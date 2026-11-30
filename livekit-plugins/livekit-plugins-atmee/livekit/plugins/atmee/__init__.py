@@ -27,6 +27,7 @@ studio or with the Atmee API)::
 See https://docs.livekit.io/agents/models/avatar/plugins/atmee/ for more information.
 """
 
+from ._face import EMOTIONS
 from .api import (
     SUPPORTED_AVATAR_VERSIONS,
     AtmeeAPI,
@@ -41,11 +42,13 @@ from .api import (
     AvatarInfo,
     AvatarSessionInfo,
     AvatarVersion,
+    SpeechSessionInfo,
 )
 from .avatar import AvatarSession
 from .version import __version__
 
 __all__ = [
+    "EMOTIONS",
     "SUPPORTED_AVATAR_VERSIONS",
     "AtmeeAPI",
     "AtmeeAvatarBusyError",
@@ -60,6 +63,7 @@ __all__ = [
     "AvatarSession",
     "AvatarSessionInfo",
     "AvatarVersion",
+    "SpeechSessionInfo",
     "__version__",
 ]
 

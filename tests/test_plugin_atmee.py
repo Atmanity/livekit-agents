@@ -19,6 +19,7 @@ import pytest_asyncio
 from aiohttp import web
 from aiohttp.test_utils import TestServer
 
+import livekit.plugins.atmee._face as atmee_face
 import livekit.plugins.atmee.api as atmee_api
 import livekit.plugins.atmee.avatar as atmee_avatar
 from livekit import api as lk_api, rtc
@@ -65,11 +66,43 @@ STARTED = {
 }
 
 
+class FakeCauseur:
+    """Speech sessions' WebSockets: each connection is started, records what
+    the plugin sends, and lets the test send it events."""
+
+    def __init__(self) -> None:
+        self.connections: list[SimpleNamespace] = []
+
+    async def handle(self, request: web.Request) -> web.WebSocketResponse:
+        ws = web.WebSocketResponse(protocols=("atmee-live",))
+        await ws.prepare(request)
+        conn = SimpleNamespace(ws=ws, received=[], headers=dict(request.headers))
+        self.connections.append(conn)
+        async for message in ws:
+            event = json.loads(message.data)
+            conn.received.append(event)
+            if event["type"] == "session.start":
+                await ws.send_json({"type": "session.started", "session": {}})
+        return ws
+
+    def sent(self, n: int = -1, kind: str | None = None) -> list[dict[str, Any]]:
+        events = self.connections[n].received if self.connections else []
+        return [e for e in events if kind is None or e["type"] == kind]
+
+    async def close(self, reason: str | None, n: int = -1) -> None:
+        ws = self.connections[n].ws
+        if reason is not None:
+            await ws.send_json({"type": "session.closed", "reason": reason})
+        await ws.close()
+
+
 class FakeAtmee:
     """A scripted Atmee API: answers each (method, path) from a queue and records
     every request; ``session`` is an HTTP client for it."""
 
     def __init__(self) -> None:
+        self.causeur = FakeCauseur()
+        self.ws_url = ""
         self.requests: list[SimpleNamespace] = []
         self.answers: dict[tuple[str, str], deque[dict[str, Any]]] = defaultdict(deque)
         self.session: aiohttp.ClientSession
@@ -123,9 +156,11 @@ def _env(monkeypatch: pytest.MonkeyPatch) -> None:
 @pytest_asyncio.fixture
 async def fake(monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[FakeAtmee]:
     fa, app = FakeAtmee(), web.Application()
+    app.router.add_get("/ws", fa.causeur.handle)
     app.router.add_route("*", "/{tail:.*}", fa.handle)
     async with TestServer(app) as server, aiohttp.ClientSession() as fa.session:
         monkeypatch.setenv("ATMEE_API_URL", str(server.make_url("")).rstrip("/"))
+        fa.ws_url = str(server.make_url("/ws"))
         yield fa
 
 
@@ -1086,3 +1121,235 @@ async def test_a_start_whose_avatar_never_joins_ends_it_and_raises(
     with pytest.raises(AtmeeException) as exc:
         await _start(api, wait_for="avatar_joined")
     assert exc.value.code == "avatar_did_not_join" and len(fake.calls("POST", END)) == 2
+
+
+# --- the face: render-only events and sealed prompts ---------------------------------
+
+SPEECH = "/v1/speech_sessions"
+
+
+def _speech(fake: FakeAtmee, n: int = 1) -> None:
+    """Script ``n`` speech-session reservations, each to the fake Causeur."""
+    for i in range(n):
+        fake.script(
+            "POST",
+            SPEECH,
+            201,
+            {
+                "sessionId": f"speech-{len(fake.calls('POST', SPEECH)) + i + 1}",
+                "url": fake.ws_url,
+                "token": "one-connection-token",
+                "actualDurationSeconds": 600,
+                "mode": "render",
+                "avatarSessionId": SESSION_ID,
+            },
+        )
+
+
+class RpcRoom(FakeRoom):
+    """A room whose renderer answers RPCs: each call is recorded."""
+
+    def __init__(self, answer: Any = None) -> None:
+        super().__init__()
+        self.calls: list[tuple[str, Any]] = []
+        self.answer = answer
+        self.remote_participants = {"atmee-avatar-agent": _renderer("PA_1")}
+        room = self
+
+        class Local:
+            identity = "my-agent"
+
+            async def perform_rpc(
+                self,
+                *,
+                destination_identity: str,
+                method: str,
+                payload: str,
+                response_timeout: float,
+            ) -> str:
+                room.calls.append((method, json.loads(payload)))
+                if isinstance(room.answer, Exception):
+                    raise room.answer
+                return json.dumps({"accepted": True})
+
+        self.local_participant = Local()  # type: ignore[assignment]
+
+
+def _blob(mode: str, seq: int, session: int = 1) -> dict[str, Any]:
+    return {
+        "v": 1,
+        "keyId": "0123456789abcdef",
+        "mode": mode,
+        "session": session,
+        "seq": seq,
+        "nonce": "n",
+        "ct": f"c{seq}",
+    }
+
+
+async def test_events_open_a_render_session_on_first_use(fake: FakeAtmee) -> None:
+    fake.script("POST", START, 202, STARTED)
+    avatar = _avatar(http_session=fake.session)
+    avatar.set_emotion("amused")  # before the start: sent once it has started
+    _speech(fake)
+    await avatar.start(FakeAgentSession(), RpcRoom())  # type: ignore[arg-type]
+    await _until(lambda: fake.causeur.sent(kind="causeur.avatar.event"))
+    reserved = fake.calls("POST", SPEECH)[0].json
+    assert reserved["mode"] == "render" and reserved["avatarSessionId"] == SESSION_ID
+    assert reserved["avatarId"] == AVATAR_ID and reserved["maxDurationSeconds"] >= 60
+    conn = fake.causeur.connections[0]
+    assert conn.headers["Authorization"] == "Bearer one-connection-token"  # never the API key
+    assert conn.received[0] == {"type": "session.start", "session": {"model": "causeur"}}
+    avatar.gesture("waves  hello", seconds=3)
+    await _until(lambda: len(fake.causeur.sent(kind="causeur.avatar.event")) >= 3)
+    events = fake.causeur.sent(kind="causeur.avatar.event")
+    assert {"type": "causeur.avatar.event", "emotion": "amused"} in events
+    assert events[-1] == {"type": "causeur.avatar.event", "gesture": "waves hello", "seconds": 3}
+    for bad in (
+        lambda: avatar.set_emotion("ecstatic"),
+        lambda: avatar.gesture(" "),
+        lambda: avatar.gesture("nods", seconds=25),
+    ):
+        with pytest.raises(ValueError):
+            bad()
+    fake.script("POST", f"{SPEECH}/speech-1/end", 200, {})
+    fake.script("POST", END, 200, {})
+    await avatar.aclose()
+    assert fake.calls("POST", f"{SPEECH}/speech-1/end")  # free, but ended at once
+    avatar.set_emotion("sad")  # after close: nothing
+    await asyncio.sleep(0.02)
+    assert len(fake.calls("POST", SPEECH)) == 1
+
+
+async def test_without_events_no_speech_session_is_opened(fake: FakeAtmee) -> None:
+    fake.script("POST", START, 202, STARTED)
+    fake.script("POST", END, 200, {})
+    avatar = _avatar(http_session=fake.session)
+    await avatar.start(FakeAgentSession(), RpcRoom())  # type: ignore[arg-type]
+    await avatar.aclose()
+    assert not fake.calls("POST", SPEECH)
+
+
+async def test_sealed_prompts_are_relayed_in_order_and_replayed_to_a_replacement() -> None:
+    room = RpcRoom()
+    relay = atmee_face.PromptRelay(room, "atmee-avatar-agent")  # type: ignore[arg-type]
+    for blob in (_blob("talking", 1), _blob("listening", 2), _blob("talking", 3)):
+        relay.prompt(blob)
+    await _until(lambda: len(room.calls) == 3)
+    assert [(m, b["seq"]) for m, b in room.calls] == [
+        ("avatar.set_sealed_prompt", 1),
+        ("avatar.set_sealed_prompt", 2),
+        ("avatar.set_sealed_prompt", 3),
+    ]
+    relay.replay()  # a replacement starts with no prompt: the latest of each mode
+    await _until(lambda: len(room.calls) == 5)
+    assert [(b["mode"], b["seq"]) for _, b in room.calls[3:]] == [("listening", 2), ("talking", 3)]
+    await relay.aclose()
+
+
+async def test_a_renderer_that_cannot_open_sealed_prompts_gets_no_more(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    room = RpcRoom(answer=rtc.RpcError(rtc.RpcError.ErrorCode.UNSUPPORTED_METHOD, "no"))
+    relay = atmee_face.PromptRelay(room, "atmee-avatar-agent")  # type: ignore[arg-type]
+    relay.prompt(_blob("talking", 1))
+    await _until(lambda: relay.unsupported)
+    relay.prompt(_blob("talking", 2))
+    await asyncio.sleep(0.02)
+    assert len(room.calls) == 1 and caplog.text.count("cannot open sealed prompts") == 1
+    await relay.aclose()
+
+
+async def test_prompts_wait_for_the_renderer_to_join() -> None:
+    room = RpcRoom()
+    room.remote_participants = {}
+    relay = atmee_face.PromptRelay(room, "atmee-avatar-agent")  # type: ignore[arg-type]
+    relay.prompt(_blob("talking", 1))
+    await asyncio.sleep(0.02)
+    assert not room.calls
+    room.remote_participants = {"atmee-avatar-agent": _renderer("PA_1")}
+    room.emit("participant_connected", _renderer("PA_1"))
+    await _until(lambda: room.calls)
+    await relay.aclose()
+
+
+async def test_prompts_from_causeur_reach_the_renderer_and_playback_reaches_causeur(
+    fake: FakeAtmee,
+) -> None:
+    fake.script("POST", START, 202, STARTED)
+    room = RpcRoom()
+    avatar = _avatar(http_session=fake.session)
+    _speech(fake)
+    await avatar.start(FakeAgentSession(), room)  # type: ignore[arg-type]
+    avatar.set_emotion("warm")
+    await _until(lambda: fake.causeur.sent(kind="causeur.avatar.event"))
+    await fake.causeur.connections[0].ws.send_json(
+        {"type": "causeur.avatar.prompt", "blob": _blob("talking", 1)}
+    )
+    await _until(lambda: room.calls)
+    assert room.calls[0] == ("avatar.set_sealed_prompt", _blob("talking", 1))
+    # the renderer's receipts for the agent's audio, as playback-v2
+    output = avatar._audio_output
+    assert output is not None
+    output.emit("playback_started", SimpleNamespace(created_at=0.0))
+    output.emit("playback_finished", SimpleNamespace(playback_position=1.5, interrupted=True))
+    await _until(lambda: len(fake.causeur.sent(kind="causeur.playback.ack")) == 2)
+    started, finished = fake.causeur.sent(kind="causeur.playback.ack")
+    assert started == {
+        "type": "causeur.playback.ack",
+        "status": "started",
+        "delivery_id": 1,
+        "playback_id": "agent-1",
+        "start_sample": 0,
+    }
+    assert finished["status"] == "finished" and finished["played_samples"] == 36000
+    assert finished["interrupted"] is True and finished["position_source"] == "renderer_reported"
+    fake.script("POST", f"{SPEECH}/speech-1/end", 200, {})
+    fake.script("POST", END, 200, {})
+    await avatar.aclose()
+
+
+async def test_the_render_session_is_renewed_and_retried_within_limits(
+    fake: FakeAtmee, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fake.script("POST", START, 202, STARTED)
+    fake.script("POST", f"{SPEECH}/speech-1/end", 200, {}, times=10)
+    avatar = _avatar(http_session=fake.session)
+    _speech(fake, 6)
+    await avatar.start(FakeAgentSession(), RpcRoom())  # type: ignore[arg-type]
+    avatar.set_emotion("curious")
+    await _until(lambda: fake.causeur.sent(kind="causeur.avatar.event"))
+    # it ran its length: the next one at once, the emotion held sent first
+    await fake.causeur.close("expired")
+    await _until(
+        lambda: (
+            len(fake.causeur.connections) == 2 and fake.causeur.sent(kind="causeur.avatar.event")
+        )
+    )
+    assert fake.causeur.sent(kind="causeur.avatar.event")[0]["emotion"] == "curious"
+    # drops and the server's trouble: at most 3 in 10 minutes, then it stops
+    for reason in ("server_error", None, "drained", "server_error"):
+        n = len(fake.causeur.connections)
+        await fake.causeur.close(reason)
+        await asyncio.sleep(0.05)
+        if n < 5:
+            await _until(lambda n=n: len(fake.causeur.connections) == n + 1)
+    await asyncio.sleep(0.05)
+    assert len(fake.calls("POST", SPEECH)) == 5  # the first, the renewal, 3 retries
+    fake.script("POST", END, 200, {})
+    await avatar.aclose()
+
+
+async def test_a_final_end_stops_the_render_session(fake: FakeAtmee) -> None:
+    fake.script("POST", START, 202, STARTED)
+    fake.script("POST", f"{SPEECH}/speech-1/end", 200, {}, times=3)
+    avatar = _avatar(http_session=fake.session)
+    _speech(fake, 2)
+    await avatar.start(FakeAgentSession(), RpcRoom())  # type: ignore[arg-type]
+    avatar.set_emotion("calm")
+    await _until(lambda: fake.causeur.sent(kind="causeur.avatar.event"))
+    await fake.causeur.close("balance_exhausted")
+    await asyncio.sleep(0.05)
+    assert len(fake.calls("POST", SPEECH)) == 1
+    fake.script("POST", END, 200, {})
+    await avatar.aclose()

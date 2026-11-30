@@ -37,6 +37,8 @@ from livekit.agents.voice.avatar import AvatarSession as BaseAvatarSession, Data
 from livekit.agents.voice.io import AudioOutput
 from livekit.agents.voice.room_io import ATTRIBUTE_PUBLISH_ON_BEHALF
 
+from ._face import PlaybackReport, PromptRelay, emotion_event, gesture_event
+from ._live import CauseurLink
 from .api import (
     AtmeeAPI,
     AtmeeException,
@@ -387,6 +389,15 @@ class AvatarSession(
         self._last_beat: float | None = None
         self._beat_heard = asyncio.Event()
         self._watch_task: asyncio.Task[None] | None = None
+        # The face Causeur directs: sealed prompts relayed to the renderer,
+        # and, once the agent first asks for an emotion or a gesture, a
+        # render-only speech session that takes its events.
+        self._relay: PromptRelay | None = None
+        self._events_link: CauseurLink | None = None
+        self._report = PlaybackReport(self._report_playback)
+        self._emotion: str | None = None
+        self._early_events: list[dict[str, Any]] = []
+        self._sends: set[asyncio.Task[Any]] = set()
 
     @property
     def avatar_identity(self) -> str:
@@ -395,6 +406,86 @@ class AvatarSession(
     @property
     def provider(self) -> str:
         return "atmee"
+
+    def set_emotion(self, emotion: str) -> None:
+        """Show ``emotion`` from now on, until the next one: one of
+        :data:`EMOTIONS` (``"amused"``, ``"sad"``, ...).
+
+        Causeur turns it into the face's prompts, which show about 2 s
+        later. The first call opens a render-only speech session for the
+        avatar (free; the avatar session bills the render). With a renderer
+        that cannot open sealed prompts it does nothing but log once.
+        Raises ``ValueError`` for an emotion not in :data:`EMOTIONS`.
+        """
+        event = emotion_event(emotion)
+        self._emotion = emotion
+        self._send_event(event)
+
+    def gesture(self, gesture: str, *, seconds: float | None = None) -> None:
+        """Show a gesture now: a few free words (``"waves hello"``), for
+        ``seconds`` (more than 0, at most 20; 3 when not given).
+
+        Causeur's gesture writer turns the words into moves, which show
+        about 2 s later. Like :meth:`set_emotion`, the first call opens a
+        render-only speech session. Raises ``ValueError`` for an empty
+        gesture, one over 200 characters, or seconds out of range.
+        """
+        self._send_event(gesture_event(gesture, seconds))
+
+    def _send_event(self, event: dict[str, Any]) -> None:
+        if self._closed:
+            logger.debug("atmee avatar event after close ignored")
+            return
+        if self.session_id is None:
+            # sent once the render has started
+            self._early_events.append(event)
+            return
+        link = self._open_events_link()
+        self._spawn(link.send(event))
+
+    def _open_events_link(self) -> CauseurLink:
+        if self._events_link is None:
+            self._events_link = CauseurLink(
+                self._api,
+                self._avatar_id,
+                mode="render",
+                name="render",
+                avatar_session_id=lambda: self.session_id,
+                max_duration_seconds=lambda: max(60, int(self._ceiling_left())),
+                on_open=self._on_events_open,
+                on_event=self._on_face_event,
+            )
+            self._events_link.start()
+        return self._events_link
+
+    async def _on_events_open(self, info: Any, started: dict[str, Any]) -> None:
+        # the new session knows nothing: the emotion held goes first
+        link = self._events_link
+        if link is not None and self._emotion is not None:
+            await link.send(emotion_event(self._emotion), keep=False)
+
+    def _on_face_event(self, event: dict[str, Any]) -> None:
+        if event.get("type") == "causeur.avatar.prompt" and self._relay is not None:
+            self._relay.prompt(event.get("blob"))
+
+    def _report_playback(self, ack: dict[str, Any]) -> None:
+        link = self._events_link
+        if link is not None and link.is_open:
+            # a receipt for a session gone is stale: not kept for the next
+            self._spawn(link.send(ack, keep=False))
+
+    def _on_playback_started(self, _: Any) -> None:
+        self._report.started()
+
+    def _on_playback_finished(self, ev: Any) -> None:
+        self._report.finished(
+            float(getattr(ev, "playback_position", 0.0)), bool(getattr(ev, "interrupted", False))
+        )
+
+    def _spawn(self, coro: Any) -> None:
+        task = asyncio.ensure_future(coro)
+        self._sends.add(task)
+        task.add_done_callback(self._sends.discard)
 
     async def start(
         self,
@@ -586,7 +677,11 @@ class AvatarSession(
 
         self._previous_audio = agent_session.output.audio
         self._previous_audio_tail = _last_sink(self._previous_audio)
+        self._relay = PromptRelay(room, self._avatar_participant_identity)
         self._route_audio_to_avatar(agent_session, room)
+        early, self._early_events = self._early_events, []
+        for event in early:
+            self._send_event(event)
 
     def _token(self, ttl_seconds: float) -> str:
         """The avatar participant's join token, minted with your LiveKit secret."""
@@ -625,6 +720,8 @@ class AvatarSession(
             # the renderer it spoke to is gone; nothing will answer for it
             self._audio_output.avatar_lost()
         self._audio_output, self._audio_agent_session = output, agent_session
+        output.on("playback_started", self._on_playback_started)
+        output.on("playback_finished", self._on_playback_finished)
         agent_session.output.replace_audio_tail(output)
 
     def _give_the_agent_its_voice_back(self) -> None:
@@ -825,6 +922,9 @@ class AvatarSession(
             "atmee avatar replaced",
             extra={"session_id": info.session_id, "previous_session_id": previous_session_id},
         )
+        if self._relay is not None:
+            # it starts with no prompt: the latest of each mode
+            self._relay.replay()
         self.emit("avatar_replaced", info)
 
     async def _end_session_quietly(self, session_id: str) -> None:
@@ -930,6 +1030,11 @@ class AvatarSession(
         if self._audio_output is not None:
             # nothing plays the agent's audio once the avatar is removed
             self._audio_output.avatar_lost()
+        link, self._events_link = self._events_link, None
+        if link is not None:
+            await link.aclose()
+        if self._relay is not None:
+            await self._relay.aclose()
         if self._start_request is not None and not self._start_request.done():
             # A start is still waiting on its request, with no session to end
             # yet: once the request returns, the session it opened is ended and

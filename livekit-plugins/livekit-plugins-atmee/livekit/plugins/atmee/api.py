@@ -274,6 +274,24 @@ class AvatarSessionInfo:
     raw: dict[str, Any] = field(default_factory=dict, repr=False)
 
 
+SpeechSessionMode = Literal["speech", "render", "text"]
+
+
+@dataclass
+class SpeechSessionInfo:
+    """The ``201`` body of ``POST /v1/speech_sessions``: where to connect,
+    and the one-connection token (valid 60 s) to connect with."""
+
+    session_id: str
+    url: str
+    token: str
+    actual_duration_seconds: int
+    mode: str | None = None
+    avatar_session_id: str | None = None
+    """The avatar session it is linked to; None when it is not (no prompts)."""
+    raw: dict[str, Any] = field(default_factory=dict, repr=False)
+
+
 @dataclass
 class AvatarInfo:
     """What ``GET /v1/avatars/{avatarId}`` reports about an avatar.
@@ -535,6 +553,59 @@ class AtmeeAPI:
             _ENGINE_CACHE.clear()
         _ENGINE_CACHE[key] = (info.engine, loop.time())
         return _START_TOTAL_TIMEOUT[_generation(info.engine)][wait_for]
+
+    async def create_speech_session(
+        self,
+        avatar_id: str,
+        *,
+        mode: SpeechSessionMode | None = None,
+        avatar_session_id: str | None = None,
+        max_duration_seconds: int | None = None,
+        language: str | None = None,
+        settings: dict[str, Any] | None = None,
+    ) -> SpeechSessionInfo:
+        """Reserve a speech session with ``avatar_id``'s speech server.
+
+        ``mode`` is ``"speech"`` (speech-to-speech, the default), ``"render"``
+        (the agent's emotion and gesture events in, sealed prompts out) or
+        ``"text"`` (the agent's text voiced in the avatar's voice).
+        ``avatar_session_id`` links it to one of your avatar sessions, whose
+        renderer it then seals the avatar's prompts for. Never retried: each
+        reservation is a session of its own.
+        """
+        payload: dict[str, Any] = {"avatarId": avatar_id}
+        if mode is not None:
+            payload["mode"] = mode
+        if avatar_session_id:
+            payload["avatarSessionId"] = avatar_session_id
+        if max_duration_seconds is not None:
+            payload["maxDurationSeconds"] = int(max_duration_seconds)
+        if language:
+            payload["language"] = language
+        if settings:
+            payload["settings"] = settings
+        data = await self._request("POST", "/v1/speech_sessions", json=payload, retry=False)
+        session_id, url, token = data.get("sessionId"), data.get("url"), data.get("token")
+        if not all(isinstance(v, str) and v for v in (session_id, url, token)):
+            raise AtmeeException(
+                "the Atmee API reserved a speech session but returned no sessionId, url or token",
+                code="invalid_response",
+            )
+        linked = data.get("avatarSessionId")
+        return SpeechSessionInfo(
+            session_id=str(session_id),
+            url=str(url),
+            token=str(token),
+            actual_duration_seconds=int(data.get("actualDurationSeconds") or 0),
+            mode=str(data["mode"]) if isinstance(data.get("mode"), str) else None,
+            avatar_session_id=linked if isinstance(linked, str) and linked else None,
+            raw=data,
+        )
+
+    async def end_speech_session(self, session_id: str) -> dict[str, Any]:
+        """End a speech session now. One started with a mode or a link
+        stops billing at once."""
+        return await self._request("POST", f"/v1/speech_sessions/{session_id}/end")
 
     async def end_avatar_session(self, session_id: str) -> dict[str, Any]:
         """Stop billing for a session now. Idempotent: ending an ended session
