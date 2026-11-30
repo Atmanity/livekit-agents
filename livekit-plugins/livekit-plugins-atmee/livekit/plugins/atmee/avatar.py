@@ -374,6 +374,7 @@ class AvatarSession(
         self._room_name = ""
         self._agent_identity = ""
         self._render_started_at = 0.0
+        self._ceiling = self._max_duration_seconds
         self._replace_task: asyncio.Task[None] | None = None
         self._replacing_retiring = False
         self._replacements: deque[float] = deque()
@@ -572,6 +573,9 @@ class AvatarSession(
         )
 
         self._render_started_at = asyncio.get_running_loop().time()
+        # the ceiling the API granted, which may be shorter than the one asked
+        if info.max_duration_seconds > 0:
+            self._ceiling = min(self._max_duration_seconds, info.max_duration_seconds)
 
         self._room_for_events = room
         room.on("participant_connected", self._on_participant_connected)
@@ -745,7 +749,7 @@ class AvatarSession(
 
     def _ceiling_left(self) -> float:
         elapsed = asyncio.get_running_loop().time() - self._render_started_at
-        return self._max_duration_seconds - elapsed
+        return self._ceiling - elapsed
 
     def _may_replace(self) -> bool:
         if self._agent_session_for_events is None or self._room_for_events is None:
@@ -784,6 +788,8 @@ class AvatarSession(
                 # its voice moves over only once it is in the room
                 wait_for="avatar_joined",
                 stop=self._stop_start,
+                # it opens the sealed prompts meant for the one it replaces
+                replaces_session_id=previous_session_id,
             )
         )
         self._start_request = request

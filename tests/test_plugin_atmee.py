@@ -107,8 +107,9 @@ class FakeAtmee:
 
 
 @pytest.fixture(autouse=True)
-def _fresh_engine_cache() -> None:
+def _fresh_engine_cache(monkeypatch: pytest.MonkeyPatch) -> None:
     atmee_api._ENGINE_CACHE.clear()
+    monkeypatch.setattr(atmee_api, "_JOIN_POLL_INTERVAL", 0.01)
 
 
 @pytest.fixture(autouse=True)
@@ -544,10 +545,11 @@ async def test_create_avatar_refuses_what_cannot_build(
         await api.create_avatar("Val", b"jpeg", engine="v2")
     with pytest.raises(ValueError, match="engine"):
         await api.create_avatar("Val", b"jpeg", engine="v3")  # type: ignore[arg-type]
-    # the older avatar_version still asks for an engine, which it never did
-    with pytest.raises(ValueError, match="voice"):
-        await api.create_avatar("Val", b"jpeg", avatar_version="v2")
-    assert "avatar_version is deprecated" in caplog.text and fake.requests == []
+    assert fake.requests == []
+    # avatar_version is ignored, as it always was here: a v1 avatar
+    fake.script("POST", "/v1/avatars", 201, {"avatarId": AVATAR_ID, "status": "ready"})
+    assert await api.create_avatar("Val", b"jpeg", avatar_version="v2") == AVATAR_ID
+    assert "avatar_version is deprecated" in caplog.text
 
 
 async def test_wait_until_ready(fake: FakeAtmee) -> None:
@@ -692,7 +694,9 @@ async def test_close_stops_asking_a_warming_avatar_again(fake: FakeAtmee) -> Non
 
 
 async def test_start_forwards_its_options_and_is_one_shot(fake: FakeAtmee) -> None:
-    fake.script("POST", START, 202, {**STARTED, "status": "avatar_joined"})
+    fake.script("POST", START, 202, STARTED)
+    fake.script("GET", SESSION, 200, {"status": "pending"})
+    fake.script("GET", SESSION, 200, {"status": "active", "avatarJoinedAt": "2026-11-30T10:00:00Z"})
     fake.script("POST", START, 202, {"status": "initializing"})
     avatar = _avatar(
         http_session=fake.session,
@@ -702,7 +706,10 @@ async def test_start_forwards_its_options_and_is_one_shot(fake: FakeAtmee) -> No
     )
     await avatar.start(FakeAgentSession(), FakeRoom())  # type: ignore[arg-type]
     call = fake.calls("POST", START)[0]
-    assert call.query == {"waitFor": "avatar_joined"} and call.json["maxDurationSeconds"] == 600
+    # acknowledged first, then read until the avatar is in: a request held
+    # open for a cold v2 avatar would outlast the proxies on the way
+    assert call.query == {} and call.json["maxDurationSeconds"] == 600
+    assert len(fake.calls("GET", SESSION)) == 2
     claims = lk_api.TokenVerifier("APIdevkey", LIVEKIT_SECRET).verify(call.json["livekitToken"])
     assert claims.identity == "val" == avatar.avatar_identity
     assert avatar.session_info is not None and avatar.session_info.status == "avatar_joined"
@@ -903,8 +910,10 @@ async def test_close_stops_the_agent_waiting_on_the_avatar(
 
 # --- replacing a lost renderer -----------------------------------------------------
 
-END2 = f"/v1/avatar_sessions/{SESSION_ID2}/end"
-STARTED2 = {**STARTED, "sessionId": SESSION_ID2, "status": "avatar_joined"}
+SESSION2 = f"/v1/avatar_sessions/{SESSION_ID2}"
+END2 = f"{SESSION2}/end"
+STARTED2 = {**STARTED, "sessionId": SESSION_ID2}
+JOINED = {"status": "active", "avatarJoinedAt": "2026-11-30T10:00:00Z"}
 
 
 def _renderer(sid: str) -> SimpleNamespace:
@@ -947,6 +956,7 @@ async def test_a_renderer_that_left_is_replaced(fake: FakeAtmee) -> None:
     first = avatar._audio_output
     fake.script("POST", END, 200, {})
     fake.script("POST", START, 202, STARTED2)
+    fake.script("GET", SESSION2, 200, JOINED)
     room.emit("participant_disconnected", _renderer("PA_1"))
     await _until(lambda: events["avatar_replaced"])
 
@@ -954,7 +964,8 @@ async def test_a_renderer_that_left_is_replaced(fake: FakeAtmee) -> None:
     # before the agent's voice moves to it, within what is left of the ceiling
     assert _paths(fake) == [("POST", START), ("POST", END), ("POST", START)]
     again = fake.calls("POST", START)[1]
-    assert again.query == {"waitFor": "avatar_joined"}
+    assert again.json["replacesSessionId"] == SESSION_ID  # its sealed prompts carry over
+    assert fake.calls("GET", SESSION2)  # in the room before the voice moves
     assert 3590 <= again.json["maxDurationSeconds"] <= 3600
     claims = lk_api.TokenVerifier("APIdevkey", LIVEKIT_SECRET).verify(again.json["livekitToken"])
     assert claims.identity == "atmee-avatar-agent" and claims.video.can_subscribe is False
@@ -985,6 +996,7 @@ async def test_a_renderer_whose_heartbeat_stops_is_replaced(
     avatar, room, _, events = await _started_avatar(fake)
     fake.script("POST", END, 200, {})
     fake.script("POST", START, 202, STARTED2)
+    fake.script("GET", SESSION2, 200, JOINED)
     await asyncio.sleep(0.1)
     assert not events["avatar_replaced"]  # never heard from: never taken for dead
     room.emit("data_received", _status("avatar_worker_heartbeat"))
@@ -1001,6 +1013,7 @@ async def test_a_retiring_renderer_plays_on_until_its_replacement_is_in(
     avatar, room, _, events = await _started_avatar(fake)
     first = avatar._audio_output
     fake.script("POST", START, 202, STARTED2, delay=0.05)
+    fake.script("GET", SESSION2, 200, JOINED)
     fake.script("POST", END, 200, {})
     room.emit("data_received", _status("avatar_worker_going_away"))
     await _until(lambda: fake.calls("POST", START)[1:])
@@ -1043,6 +1056,7 @@ async def test_close_during_a_replacement_ends_the_late_render(fake: FakeAtmee) 
     avatar, room, _, events = await _started_avatar(fake)
     fake.script("POST", END, 200, {})
     fake.script("POST", START, 202, STARTED2, delay=0.2)
+    fake.script("GET", SESSION2, 200, JOINED)
     fake.script("POST", END2, 200, {})
     room.emit("participant_disconnected", _renderer("PA_1"))
     await _until(lambda: fake.calls("POST", START)[1:])
@@ -1050,3 +1064,25 @@ async def test_close_during_a_replacement_ends_the_late_render(fake: FakeAtmee) 
     await _until(lambda: fake.calls("POST", END2))  # the render it opened is ended
     await _until(lambda: avatar._api._session is None)
     assert not events["avatar_replaced"]
+
+
+async def test_a_start_whose_avatar_never_joins_ends_it_and_raises(
+    fake: FakeAtmee, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(
+        atmee_api, "_START_TOTAL_TIMEOUT", {g: {"avatar_joined": 0.1} for g in ("v1", "v2")}
+    )
+    fake.script("POST", START, 202, STARTED, times=2)
+    fake.script("GET", SESSION, 200, {"status": "pending"}, times=100)
+    fake.script("POST", END, 200, {}, times=2)
+    api = AtmeeAPI(session=fake.session, conn_options=FAST)
+    with pytest.raises(AtmeeException) as exc:
+        await _start(api, wait_for="avatar_joined")
+    assert exc.value.code == "avatar_join_timeout" and len(fake.calls("POST", END)) == 1
+
+    # one that fails before its avatar joins is ended the same way
+    fake.answers[("GET", SESSION)].clear()
+    fake.script("GET", SESSION, 200, {"status": "failed", "failureCode": "AVATAR_DID_NOT_JOIN"})
+    with pytest.raises(AtmeeException) as exc:
+        await _start(api, wait_for="avatar_joined")
+    assert exc.value.code == "avatar_did_not_join" and len(fake.calls("POST", END)) == 2
