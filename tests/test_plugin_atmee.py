@@ -1816,3 +1816,50 @@ async def test_an_avatar_session_finds_the_realtime_model(fake: FakeAtmee) -> No
     await avatar.aclose()
     assert model._face is None
     await model.aclose()
+
+
+async def test_with_a_voice_events_go_on_its_session_not_a_second_one(fake: FakeAtmee) -> None:
+    # two sessions sealing for one renderer would contend: the voice's own takes the events
+    fake.causeur.respond = TextCauseur()
+    _text_speech(fake, 1, linked=SESSION_ID)
+    tts = atmee.TTS(avatar_id=AVATAR_ID, http_session=fake.session)
+    agent_session = FakeAgentSession()
+    agent_session.tts = tts  # type: ignore[attr-defined]
+    fake.script("POST", START, 202, STARTED)
+    avatar = _avatar(http_session=fake.session)
+    avatar.set_emotion("warm")  # before the start: held, then sent on the voice's session
+    await avatar.start(agent_session, RpcRoom())  # type: ignore[arg-type]
+    avatar.gesture("nods")
+    await _until(lambda: len(fake.causeur.sent(kind="causeur.avatar.event")) >= 2)
+    events = fake.causeur.sent(kind="causeur.avatar.event")
+    assert {"type": "causeur.avatar.event", "emotion": "warm"} in events
+    assert events[-1] == {"type": "causeur.avatar.event", "gesture": "nods"}
+    assert [c.json.get("mode") for c in fake.calls("POST", SPEECH)] == ["text"]  # no render one
+    fake.script("POST", END, 200, {})
+    fake.script("POST", f"{SPEECH}/text-1/end", 200, {})
+    await avatar.aclose()
+    await tts.aclose()
+
+
+async def test_with_a_realtime_model_events_go_on_its_sessions(fake: FakeAtmee) -> None:
+    _speech_sessions(fake, 1, linked=SESSION_ID)
+    model = atmee.realtime.RealtimeModel(
+        avatar_id=AVATAR_ID, http_session=fake.session, conn_options=REALTIME_CONN
+    )
+    agent_session = FakeAgentSession()
+    agent_session.llm = model  # type: ignore[attr-defined]
+    fake.script("POST", START, 202, STARTED)
+    avatar = _avatar(http_session=fake.session)
+    await avatar.start(agent_session, RpcRoom())  # type: ignore[arg-type]
+    session = await _configured(model)
+    await _until(lambda: fake.causeur.sent(kind="session.start"))
+    avatar.set_emotion("amused")
+    await _until(lambda: fake.causeur.sent(kind="causeur.avatar.event"))
+    assert fake.causeur.sent(kind="causeur.avatar.event")[0]["emotion"] == "amused"
+    assert all(c.json.get("mode") == "speech" for c in fake.calls("POST", SPEECH))
+    fake.script("POST", END, 200, {})
+    await avatar.aclose()  # the job ends: no new session is reserved for the model
+    await asyncio.sleep(0.05)
+    assert len(fake.calls("POST", SPEECH)) == 1
+    await session.aclose()
+    await model.aclose()

@@ -131,6 +131,8 @@ class RealtimeModel(_engine.GPTLiveModel):
         self._provider_label = "Atmee"
         self._face: AvatarSession | None = None
         self._sessions: list[RealtimeSession] = []
+        # the emotion the agent asked for last: a new session gets it first
+        self._emotion: str | None = None
 
     @property
     def avatar_id(self) -> str:
@@ -153,6 +155,13 @@ class RealtimeModel(_engine.GPTLiveModel):
         await super().aclose()
         await self._atmee.aclose()
 
+    def _send_face_event(self, event: dict[str, Any]) -> None:
+        """An emotion or gesture event from the AvatarSession, for avatar2."""
+        if isinstance(event.get("emotion"), str):
+            self._emotion = event["emotion"]
+        for session in list(self._sessions):
+            session.send_event(event)
+
     def _attach_face(self, face: AvatarSession | None) -> None:
         """An AvatarSession of this avatar plays this model's voice: its speech
         sessions are linked to it from now on, a session already running
@@ -160,6 +169,10 @@ class RealtimeModel(_engine.GPTLiveModel):
         if face is self._face:
             return
         self._face = face
+        if face is None:
+            # gone (it closes with the job, often): the next session is not
+            # linked, and the one running is left as it is
+            return
         for session in list(self._sessions):
             session._relink()
 
@@ -316,6 +329,13 @@ class RealtimeSession(_engine.GPTLiveSession):
             self._msg_ch.send_nowait(event)
 
     # --- what the server sends ---------------------------------------------------
+
+    def _handle_session_started(self, event: types.SessionStartedEvent) -> None:
+        super()._handle_session_started(event)
+        emotion = self._atmee_model._emotion
+        if emotion is not None and self._linked_to:
+            # a new session knows nothing: the emotion held goes first
+            self.send_event({"type": "causeur.avatar.event", "emotion": emotion})
 
     def _handle_session_closed(self, event: types.SessionClosedEvent) -> None:
         self._closed_reason = event.reason or "closed"

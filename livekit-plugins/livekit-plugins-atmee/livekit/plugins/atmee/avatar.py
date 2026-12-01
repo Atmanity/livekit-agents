@@ -447,6 +447,12 @@ class AvatarSession(
             # sent once the render has started
             self._early_events.append(event)
             return
+        voice = self._voice
+        if voice is not None:
+            # the voice's own speech session directs the face: a second
+            # session's prompts would contend with its own
+            voice._send_face_event(event)
+            return
         link = self._open_events_link()
         self._spawn(link.send(event))
 
@@ -510,6 +516,12 @@ class AvatarSession(
         self._voice = voice
         if voice is not None:
             voice._attach_face(self)
+            link, self._events_link = self._events_link, None
+            if link is not None:
+                # the voice's sessions direct the face from now on
+                self._spawn(link.aclose())
+            if self._emotion is not None:
+                voice._send_face_event(emotion_event(self._emotion))
             if isinstance(voice, AtmeeTTS) and not _aligned_transcript(agent_session):
                 logger.warning(
                     "captions and the chat history include the avatar's tags unless the "

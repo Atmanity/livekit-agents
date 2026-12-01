@@ -183,6 +183,8 @@ class TTS(tts.TTS):
         self._playing: deque[_Delivery] = deque()
         self._face: AvatarSession | None = None
         self._sends: set[asyncio.Task[Any]] = set()
+        # the emotion the agent asked for last: a new session gets it first
+        self._emotion: str | None = None
 
     @property
     def avatar_id(self) -> str:
@@ -227,10 +229,16 @@ class TTS(tts.TTS):
             return
         self._face = face
         link = self._link
-        if link is not None and link.is_open:
+        if face is not None and link is not None and link.is_open:
             task = asyncio.ensure_future(link.reconnect())
             self._sends.add(task)
             task.add_done_callback(self._sends.discard)
+
+    def _send_face_event(self, event: dict[str, Any]) -> None:
+        """An emotion or gesture event from the AvatarSession, for avatar2."""
+        if isinstance(event.get("emotion"), str):
+            self._emotion = event["emotion"]
+        self._spawn(self._ensure_link().send(event))
 
     def _face_started(self) -> None:
         if not self._to_start:
@@ -283,6 +291,8 @@ class TTS(tts.TTS):
         link = self._link
         if link is None:
             return
+        if self._emotion is not None:
+            await link.send({"type": "causeur.avatar.event", "emotion": self._emotion}, keep=False)
         # each reply's text goes once, from what is still to say, in order:
         # what was kept for this session would repeat it
         link.drop_pending(lambda event: str(event.get("type", "")).startswith("causeur.text."))
