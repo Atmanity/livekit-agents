@@ -27,6 +27,7 @@ studio or with the Atmee API)::
 See https://docs.livekit.io/agents/models/avatar/plugins/atmee/ for more information.
 """
 
+from . import realtime
 from ._face import EMOTIONS
 from .api import (
     SUPPORTED_AVATAR_VERSIONS,
@@ -65,6 +66,7 @@ __all__ = [
     "AvatarSessionInfo",
     "AvatarVersion",
     "TTS",
+    "realtime",
     "SpeechSessionInfo",
     "__version__",
 ]

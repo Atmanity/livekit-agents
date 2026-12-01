@@ -483,15 +483,17 @@ class AvatarSession(
     def _find_voice(self, agent_session: AgentSession[Any]) -> None:
         """Link the Atmee voice the agent speaks with, if it is this avatar's:
         at the start, and again after each handoff to another agent."""
+        from .realtime import RealtimeModel
         from .tts import TTS as AtmeeTTS
 
         candidates: list[Any] = []
-        with contextlib.suppress(Exception):
-            agent_tts = agent_session.current_agent.tts
-            if is_given(agent_tts):
-                candidates.append(agent_tts)
-        candidates.append(getattr(agent_session, "tts", None))
-        voice = next((c for c in candidates if isinstance(c, AtmeeTTS)), None)
+        for attribute in ("llm", "tts"):
+            with contextlib.suppress(Exception):
+                own = getattr(agent_session.current_agent, attribute)
+                if is_given(own):
+                    candidates.append(own)
+            candidates.append(getattr(agent_session, attribute, None))
+        voice = next((c for c in candidates if isinstance(c, (AtmeeTTS, RealtimeModel))), None)
         if voice is not None and voice.avatar_id != self._avatar_id:
             if id(voice) not in self._warned_voices:
                 self._warned_voices.add(id(voice))
@@ -508,7 +510,7 @@ class AvatarSession(
         self._voice = voice
         if voice is not None:
             voice._attach_face(self)
-            if not _aligned_transcript(agent_session):
+            if isinstance(voice, AtmeeTTS) and not _aligned_transcript(agent_session):
                 logger.warning(
                     "captions and the chat history include the avatar's tags unless the "
                     "session takes them from the TTS: AgentSession(use_tts_aligned_transcript=True)"
@@ -528,14 +530,14 @@ class AvatarSession(
 
     def _on_playback_started(self, _: Any) -> None:
         self._report.started()
-        if self._voice is not None:
+        if self._voice is not None and hasattr(self._voice, "_face_started"):
             self._voice._face_started()
 
     def _on_playback_finished(self, ev: Any) -> None:
         position = float(getattr(ev, "playback_position", 0.0))
         interrupted = bool(getattr(ev, "interrupted", False))
         self._report.finished(position, interrupted)
-        if self._voice is not None:
+        if self._voice is not None and hasattr(self._voice, "_face_finished"):
             self._voice._face_finished(position, interrupted)
 
     def _spawn(self, coro: Any) -> None:

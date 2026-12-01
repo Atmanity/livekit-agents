@@ -32,6 +32,7 @@ from livekit.agents import (
     APIError,
     APIStatusError,
     Plugin,
+    llm,
 )
 from livekit.agents.voice.avatar import AvatarSession as BaseAvatarSession, DataStreamAudioOutput
 from livekit.agents.voice.io import AgentOutput, AudioOutput, AudioOutputCapabilities
@@ -88,6 +89,9 @@ class FakeCauseur:
             conn.received.append(event)
             if event["type"] == "session.start":
                 await ws.send_json({"type": "session.started", "session": {}})
+            elif event["type"] == "session.close":
+                await ws.send_json({"type": "session.closed", "reason": "close_requested"})
+                await ws.close()
             elif self.respond is not None:
                 await self.respond(conn, event)
         return ws
@@ -1597,3 +1601,218 @@ async def test_a_voice_of_another_avatar_is_not_linked(
     assert avatar._voice is None and "another avatar's" in caplog.text
     fake.script("POST", END, 200, {})
     await avatar.aclose()
+
+
+# --- speech-to-speech: atmee.realtime.RealtimeModel ---------------------------------------
+
+REALTIME_CONN = APIConnectOptions(max_retry=5, retry_interval=0.0, timeout=5.0)
+
+
+def _speech_sessions(fake: FakeAtmee, n: int, linked: str | None = None) -> None:
+    for i in range(n):
+        fake.script(
+            "POST",
+            SPEECH,
+            201,
+            {
+                "sessionId": f"s2s-{i + 1}",
+                "url": fake.ws_url,
+                "token": f"token-{i + 1}",
+                "actualDurationSeconds": 600,
+                **({"mode": "speech", "avatarSessionId": linked} if linked else {}),
+            },
+        )
+
+
+async def _configured(model: Any, **kwargs: Any) -> Any:
+    session = model.session()
+    ctx = llm.ChatContext.empty()
+    ctx.add_message(role="user", content="Hi there")
+    ctx.add_message(role="assistant", content="Hello! How can I help?")
+    await session._update_session(instructions="Be kind.", chat_ctx=ctx, tools=[], **kwargs)
+    return session
+
+
+async def test_realtime_model_starts_what_a_public_session_takes(fake: FakeAtmee) -> None:
+    _speech_sessions(fake, 1)
+    model = atmee.realtime.RealtimeModel(
+        avatar_id=AVATAR_ID,
+        http_session=fake.session,
+        conn_options=REALTIME_CONN,
+        settings={"persona": "a guide"},
+    )
+    assert (model.provider, model.model) == ("atmee", "causeur")
+    session = await _configured(model)
+    await _until(lambda: fake.causeur.sent(kind="session.start"))
+    assert fake.calls("POST", SPEECH)[0].json == {
+        "avatarId": AVATAR_ID,
+        "settings": {"persona": "a guide"},
+    }
+    assert fake.causeur.connections[0].headers["Authorization"] == "Bearer token-1"
+    start = fake.causeur.sent(kind="session.start")[0]["session"]
+    # no voice (the avatar's), no backend model, no triggers; the history seeds it
+    assert start["model"] == "causeur"
+    assert start["audio"] == {"format": {"type": "audio/pcm", "rate": 24000}}
+    assert start["delegation"] == {"type": "responses"}
+    assert "triggers" not in start and "playback_control" not in start
+    assert start["instructions"] == "Be kind." and len(start["input"]) == 2
+    await session.aclose()
+    await model.aclose()
+
+
+async def test_realtime_sessions_are_renewed_retried_and_stopped(fake: FakeAtmee) -> None:
+    _speech_sessions(fake, 6)
+    model = atmee.realtime.RealtimeModel(
+        avatar_id=AVATAR_ID, http_session=fake.session, conn_options=REALTIME_CONN
+    )
+    session = await _configured(model)
+    errors: list[Any] = []
+    session.on("error", errors.append)
+    await _until(lambda: fake.causeur.sent(kind="session.start"))
+    # it ran its length: the next one, seeded from the conversation
+    await fake.causeur.close("expired")
+    await _until(
+        lambda: len(fake.causeur.connections) == 2 and fake.causeur.sent(kind="session.start")
+    )
+    assert len(fake.causeur.sent(kind="session.start")[0]["session"]["input"]) == 2
+    # dropped connections: at most 3 in 10 minutes, then it stops
+    for _ in range(3):
+        n = len(fake.causeur.connections)
+        await fake.causeur.close(None)
+        await _until(
+            lambda n=n: (
+                len(fake.causeur.connections) == n + 1 and fake.causeur.sent(kind="session.start")
+            )
+        )
+    await fake.causeur.close(None)
+    await _until(lambda: any(not e.recoverable for e in errors))
+    assert len(fake.calls("POST", SPEECH)) == 5
+    with pytest.raises(APIError):  # the engine's close reports the error that stopped it
+        await session.aclose()
+    await model.aclose()
+
+
+async def test_a_final_end_stops_the_realtime_model(fake: FakeAtmee) -> None:
+    _speech_sessions(fake, 2)
+    model = atmee.realtime.RealtimeModel(
+        avatar_id=AVATAR_ID, http_session=fake.session, conn_options=REALTIME_CONN
+    )
+    session = await _configured(model)
+    errors: list[Any] = []
+    session.on("error", errors.append)
+    await _until(lambda: fake.causeur.sent(kind="session.start"))
+    await fake.causeur.close("balance_exhausted")
+    await _until(lambda: any(not e.recoverable for e in errors))
+    assert len(fake.calls("POST", SPEECH)) == 1  # no new billed session
+    with pytest.raises(APIError):
+        await session.aclose()
+    await model.aclose()
+
+
+async def test_with_a_face_replies_are_paced_acknowledged_and_their_prompts_relayed(
+    fake: FakeAtmee,
+) -> None:
+    _speech_sessions(fake, 1, linked=SESSION_ID)
+    model = atmee.realtime.RealtimeModel(
+        avatar_id=AVATAR_ID, http_session=fake.session, conn_options=REALTIME_CONN
+    )
+    prompts: list[Any] = []
+    model._attach_face(SimpleNamespace(session_id=SESSION_ID, _relay_prompt=prompts.append))  # type: ignore[arg-type]
+    session = await _configured(model)
+    await _until(lambda: fake.causeur.sent(kind="session.start"))
+    reserved = fake.calls("POST", SPEECH)[0].json
+    assert reserved["mode"] == "speech" and reserved["avatarSessionId"] == SESSION_ID
+    assert (
+        fake.causeur.sent(kind="session.start")[0]["session"]["playback_control"] == "playback-v2"
+    )
+    ws = fake.causeur.connections[0].ws
+    await ws.send_json({"type": "causeur.avatar.prompt", "blob": _blob("talking", 1)})
+    await ws.send_json(
+        {
+            "type": "causeur.playback.start",
+            "delivery_id": 1,
+            "playback_id": "p1",
+            "start_sample": 0,
+            "sample_rate": 24000,
+        }
+    )
+    await ws.send_json(
+        {
+            "type": "causeur.playback.audio",
+            "delivery_id": 1,
+            "offset_samples": 0,
+            "chunk_samples": 2400,
+            "delta": base64.b64encode(bytes(4800)).decode(),
+        }
+    )
+    await ws.send_json({"type": "causeur.playback.end", "delivery_id": 1})
+    heard = 0
+    stream = session.audio_stream
+    async with asyncio.timeout(2):
+        async for audio in stream:
+            heard += audio.frame.samples_per_channel
+            if heard >= 2400:
+                break
+    assert heard == 2400 and prompts == [_blob("talking", 1)]
+    await _until(lambda: len(fake.causeur.sent(kind="causeur.playback.ack")) == 2)
+    started, finished = fake.causeur.sent(kind="causeur.playback.ack")
+    assert (started["status"], finished["status"]) == ("started", "finished")
+    assert finished["played_samples"] == 2400 and finished["interrupted"] is False
+    # a cut: what was not released is dropped, and the clear answered
+    await ws.send_json(
+        {
+            "type": "causeur.playback.start",
+            "delivery_id": 2,
+            "playback_id": "p2",
+            "start_sample": 0,
+            "sample_rate": 24000,
+        }
+    )
+    await ws.send_json(
+        {
+            "type": "causeur.playback.audio",
+            "delivery_id": 2,
+            "offset_samples": 0,
+            "chunk_samples": 24000 * 5,
+            "delta": base64.b64encode(bytes(2 * 24000 * 5)).decode(),
+        }
+    )
+    await asyncio.sleep(0.1)
+    await ws.send_json({"type": "causeur.playback.clear", "delivery_id": 2})
+    await _until(lambda: len(fake.causeur.sent(kind="causeur.playback.ack")) == 4)
+    cut = fake.causeur.sent(kind="causeur.playback.ack")[-1]
+    assert cut["interrupted"] is True and 0 < cut["played_samples"] < 24000
+    await session.aclose()
+    await model.aclose()
+
+
+async def test_an_avatar_attached_later_relinks_the_realtime_session(fake: FakeAtmee) -> None:
+    _speech_sessions(fake, 1)
+    _speech_sessions(fake, 1, linked=SESSION_ID)
+    model = atmee.realtime.RealtimeModel(
+        avatar_id=AVATAR_ID, http_session=fake.session, conn_options=REALTIME_CONN
+    )
+    session = await _configured(model)
+    await _until(lambda: fake.causeur.sent(kind="session.start"))
+    model._attach_face(SimpleNamespace(session_id=SESSION_ID, _relay_prompt=lambda b: None))  # type: ignore[arg-type]
+    await _until(lambda: fake.causeur.sent(n=0, kind="session.close"))
+    await _until(
+        lambda: len(fake.causeur.connections) == 2 and fake.causeur.sent(kind="session.start")
+    )
+    assert fake.calls("POST", SPEECH)[1].json["avatarSessionId"] == SESSION_ID
+    await session.aclose()
+    await model.aclose()
+
+
+async def test_an_avatar_session_finds_the_realtime_model(fake: FakeAtmee) -> None:
+    model = atmee.realtime.RealtimeModel(avatar_id=AVATAR_ID, http_session=fake.session)
+    agent_session = FakeAgentSession()
+    agent_session.llm = model  # type: ignore[attr-defined]
+    fake.script("POST", START, 202, STARTED)
+    avatar = _avatar(http_session=fake.session)
+    await avatar.start(agent_session, RpcRoom())  # type: ignore[arg-type]
+    assert avatar._voice is model and model._face is avatar
+    fake.script("POST", END, 200, {})
+    await avatar.aclose()
+    assert model._face is None
+    await model.aclose()
