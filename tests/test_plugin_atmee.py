@@ -4,8 +4,10 @@ scripted Atmee API, and the ``AvatarSession`` lifecycle in a faked LiveKit room.
 from __future__ import annotations
 
 import asyncio
+import base64
 import io
 import json
+import re
 import zipfile
 from collections import defaultdict, deque
 from collections.abc import AsyncIterator
@@ -22,6 +24,7 @@ from aiohttp.test_utils import TestServer
 import livekit.plugins.atmee._face as atmee_face
 import livekit.plugins.atmee.api as atmee_api
 import livekit.plugins.atmee.avatar as atmee_avatar
+import livekit.plugins.atmee.tts as atmee_tts
 from livekit import api as lk_api, rtc
 from livekit.agents import (
     APIConnectionError,
@@ -72,6 +75,8 @@ class FakeCauseur:
 
     def __init__(self) -> None:
         self.connections: list[SimpleNamespace] = []
+        # answers the plugin's events, as a speech server of some mode does
+        self.respond: Any = None
 
     async def handle(self, request: web.Request) -> web.WebSocketResponse:
         ws = web.WebSocketResponse(protocols=("atmee-live",))
@@ -83,6 +88,8 @@ class FakeCauseur:
             conn.received.append(event)
             if event["type"] == "session.start":
                 await ws.send_json({"type": "session.started", "session": {}})
+            elif self.respond is not None:
+                await self.respond(conn, event)
         return ws
 
     def sent(self, n: int = -1, kind: str | None = None) -> list[dict[str, Any]]:
@@ -1351,5 +1358,242 @@ async def test_a_final_end_stops_the_render_session(fake: FakeAtmee) -> None:
     await fake.causeur.close("balance_exhausted")
     await asyncio.sleep(0.05)
     assert len(fake.calls("POST", SPEECH)) == 1
+    fake.script("POST", END, 200, {})
+    await avatar.aclose()
+
+
+# --- text mode: atmee.TTS ---------------------------------------------------------------
+
+
+class TextCauseur:
+    """A text-mode speech server: voices each reply once it is done, 0.1 s of
+    audio a word, with the words' timings; a cancel clears its delivery."""
+
+    def __init__(self, *, hold: bool = False) -> None:
+        self.texts: dict[str, str] = {}
+        self.hold = hold  # deliveries stay open until released
+        self.deliveries: dict[str, int] = {}
+        self.next_delivery = 1
+
+    async def __call__(self, conn: SimpleNamespace, event: dict[str, Any]) -> None:
+        ws, kind = conn.ws, event["type"]
+        if kind == "causeur.text.delta":
+            self.texts[event["reply_id"]] = self.texts.get(event["reply_id"], "") + event["delta"]
+        elif kind == "causeur.text.done":
+            reply_id = event["reply_id"]
+            said = re.sub(r"<[^>]*>|\[[^\]]*\]", "", self.texts.get(reply_id, ""))
+            words = said.split()
+            if not words:
+                await ws.send_json(
+                    {"type": "causeur.playback.transcript_end", "reply_id": reply_id}
+                )
+                return
+            delivery = self.next_delivery
+            self.next_delivery += 1
+            self.deliveries[reply_id] = delivery
+            samples = 2400 * len(words)
+            await ws.send_json(
+                {
+                    "type": "causeur.playback.start",
+                    "delivery_id": delivery,
+                    "playback_id": f"p{delivery}",
+                    "start_sample": 0,
+                    "sample_rate": 24000,
+                    "reply_id": reply_id,
+                }
+            )
+            await ws.send_json(
+                {
+                    "type": "causeur.text.words",
+                    "reply_id": reply_id,
+                    "playback_id": f"p{delivery}",
+                    "words": [
+                        {"text": w + " ", "start_sample": 2400 * i, "end_sample": 2400 * (i + 1)}
+                        for i, w in enumerate(words)
+                    ],
+                }
+            )
+            await ws.send_json(
+                {
+                    "type": "causeur.playback.audio",
+                    "delivery_id": delivery,
+                    "offset_samples": 0,
+                    "chunk_samples": samples,
+                    "delta": base64.b64encode(bytes(2 * samples)).decode(),
+                }
+            )
+            if not self.hold:
+                await ws.send_json({"type": "causeur.playback.end", "delivery_id": delivery})
+                await ws.send_json(
+                    {"type": "causeur.playback.transcript_end", "reply_id": reply_id}
+                )
+        elif kind == "playback.cancel":
+            delivery = self.deliveries.get(event["reply_id"])
+            if delivery is not None:
+                await ws.send_json({"type": "causeur.playback.clear", "delivery_id": delivery})
+        elif (
+            kind == "causeur.playback.ack"
+            and event["status"] == "finished"
+            and event.get("interrupted")
+        ):
+            reply_id = next(r for r, d in self.deliveries.items() if d == event["delivery_id"])
+            await ws.send_json({"type": "causeur.playback.transcript_end", "reply_id": reply_id})
+
+
+def _text_speech(fake: FakeAtmee, n: int = 1, linked: str | None = None) -> None:
+    for i in range(n):
+        fake.script(
+            "POST",
+            SPEECH,
+            201,
+            {
+                "sessionId": f"text-{i + 1}",
+                "url": fake.ws_url,
+                "token": "t",
+                "actualDurationSeconds": 600,
+                "mode": "text",
+                **({"avatarSessionId": linked} if linked else {}),
+            },
+        )
+
+
+async def _voice(tts: atmee.TTS, text: str) -> tuple[int, list[str], list[float]]:
+    """Stream ``text`` as one reply: samples heard, timed words, their ends."""
+    stream = tts.stream()
+    stream.push_text(text)
+    stream.end_input()
+    samples, words, ends = 0, [], []
+    async with stream:
+        async for ev in stream:
+            samples += ev.frame.samples_per_channel
+            for timed in ev.frame.userdata.get("lk.timed_transcripts", []):
+                words.append(str(timed))
+                ends.append(timed.end_time)
+    return samples, words, ends
+
+
+async def test_text_mode_voices_the_agents_text(fake: FakeAtmee) -> None:
+    fake.causeur.respond = TextCauseur()
+    _text_speech(fake)
+    tts = atmee.TTS(avatar_id=AVATAR_ID, http_session=fake.session)
+    assert (tts.sample_rate, tts.capabilities.aligned_transcript) == (24000, True)
+    samples, words, ends = await _voice(tts, "Hello <emotion:amused>there, [laughs] friend.")
+    # the audio in the avatar's voice, and what was said, timed and without tags
+    assert samples == 3 * 2400
+    assert "".join(words) == "Hello there, friend. " and ends == pytest.approx([0.1, 0.2, 0.3])
+    reserved = fake.calls("POST", SPEECH)[0].json
+    assert reserved == {"avatarId": AVATAR_ID, "mode": "text"}  # no face: not linked
+    sent = fake.causeur.sent()
+    assert sent[0]["session"] == {"model": "causeur", "playback_control": "playback-v2"}
+    reply_ids = {e["reply_id"] for e in sent if e["type"].startswith("causeur.text.")}
+    assert len(reply_ids) == 1
+    assert "".join(e["delta"] for e in sent if e["type"] == "causeur.text.delta") == (
+        "Hello <emotion:amused>there, [laughs] friend."
+    )
+    # with nothing that reports playback, it acknowledges its own deliveries
+    acks = [e for e in sent if e["type"] == "causeur.playback.ack"]
+    await _until(lambda: len(fake.causeur.sent(kind="causeur.playback.ack")) == 2)
+    acks = fake.causeur.sent(kind="causeur.playback.ack")
+    assert [a["status"] for a in acks] == ["started", "finished"]
+    assert acks[1]["played_samples"] == 3 * 2400 and acks[1]["interrupted"] is False
+    # one speech session serves every reply
+    samples, words, _ = await _voice(tts, "Again.")
+    assert samples == 2400 and len(fake.calls("POST", SPEECH)) == 1
+    fake.script("POST", f"{SPEECH}/text-1/end", 200, {})
+    await tts.aclose()
+    assert fake.calls("POST", f"{SPEECH}/text-1/end")
+
+
+async def test_a_reply_with_no_words_ends_without_audio(fake: FakeAtmee) -> None:
+    fake.causeur.respond = TextCauseur()
+    _text_speech(fake)
+    tts = atmee.TTS(avatar_id=AVATAR_ID, http_session=fake.session)
+    # nothing said: 10 ms of silence, so LiveKit takes it for a reply, not a failure
+    assert (await _voice(tts, "<gesture:waves:3>"))[0] == 240
+    fake.script("POST", f"{SPEECH}/text-1/end", 200, {})
+    await tts.aclose()
+
+
+async def test_a_cut_reply_is_cancelled_and_its_clear_answered(fake: FakeAtmee) -> None:
+    fake.causeur.respond = TextCauseur(hold=True)
+    _text_speech(fake)
+    tts = atmee.TTS(avatar_id=AVATAR_ID, http_session=fake.session)
+    stream = tts.stream()
+    stream.push_text("A long reply the agent cuts off.")
+    stream.end_input()
+    async for _ in stream:
+        break  # the first audio plays; then the user cuts in
+    await stream.aclose()
+    await _until(lambda: fake.causeur.sent(kind="playback.cancel"))
+    await _until(
+        lambda: [
+            a for a in fake.causeur.sent(kind="causeur.playback.ack") if a["status"] == "finished"
+        ]
+    )
+    finished = fake.causeur.sent(kind="causeur.playback.ack")[-1]
+    assert finished["interrupted"] is True and finished["position_source"] == "renderer_reported"
+    assert 0 <= finished["played_samples"] <= 7 * 2400
+    fake.script("POST", f"{SPEECH}/text-1/end", 200, {})
+    await tts.aclose()
+
+
+async def test_words_not_yet_said_go_to_the_next_session() -> None:
+    reply = atmee_tts._Reply(id="r")
+    reply.text = ["Hello <emotion:amused>there, ", "[laughs] my friend."]
+    reply.voiced = ["Hello ", "there, "]
+    assert reply.unvoiced() == " [laughs] my friend."
+    reply.voiced = []
+    assert reply.unvoiced() == "Hello <emotion:amused>there, [laughs] my friend."
+
+
+async def test_an_avatar_session_links_the_voice_and_plays_it(fake: FakeAtmee) -> None:
+    # Started after the agent session: the voice's session is replaced once,
+    # linked; the renderer's receipts are its playback state; its prompts reach
+    # the renderer.
+    fake.causeur.respond = TextCauseur()
+    _text_speech(fake, 2, linked=SESSION_ID)
+    tts = atmee.TTS(avatar_id=AVATAR_ID, http_session=fake.session)
+    tts.prewarm()
+    await _until(lambda: fake.causeur.connections)
+    agent_session = FakeAgentSession()
+    agent_session.tts = tts  # type: ignore[attr-defined]
+    fake.script("POST", START, 202, STARTED)
+    room = RpcRoom()
+    avatar = _avatar(http_session=fake.session)
+    await avatar.start(agent_session, room)  # type: ignore[arg-type]
+    await _until(lambda: len(fake.causeur.connections) == 2)
+    assert fake.calls("POST", SPEECH)[1].json["avatarSessionId"] == SESSION_ID
+    await fake.causeur.connections[1].ws.send_json(
+        {"type": "causeur.avatar.prompt", "blob": _blob("talking", 1)}
+    )
+    await _until(lambda: room.calls)
+    assert room.calls[0][0] == "avatar.set_sealed_prompt"
+
+    voicing = asyncio.create_task(_voice(tts, "Hi there."))
+    await _until(lambda: fake.causeur.sent(kind="causeur.text.done"))
+    await asyncio.sleep(0.05)
+    assert not fake.causeur.sent(kind="causeur.playback.ack")  # the renderer has not played it
+    output = avatar._audio_output
+    assert output is not None
+    output.emit("playback_started", SimpleNamespace(created_at=0.0))
+    output.emit("playback_finished", SimpleNamespace(playback_position=0.2, interrupted=False))
+    await voicing
+    await _until(lambda: len(fake.causeur.sent(kind="causeur.playback.ack")) == 2)
+    assert fake.causeur.sent(kind="causeur.playback.ack")[1]["played_samples"] == 2 * 2400
+    fake.script("POST", END, 200, {})
+    fake.script("POST", f"{SPEECH}/text-2/end", 200, {}, times=2)
+    await avatar.aclose()
+    await tts.aclose()
+
+
+async def test_a_voice_of_another_avatar_is_not_linked(
+    fake: FakeAtmee, caplog: pytest.LogCaptureFixture
+) -> None:
+    agent_session = FakeAgentSession()
+    agent_session.tts = atmee.TTS(avatar_id="another-avatar", http_session=fake.session)  # type: ignore[attr-defined]
+    fake.script("POST", START, 202, STARTED)
+    avatar = _avatar(http_session=fake.session)
+    await avatar.start(agent_session, RpcRoom())  # type: ignore[arg-type]
+    assert avatar._voice is None and "another avatar's" in caplog.text
     fake.script("POST", END, 200, {})
     await avatar.aclose()

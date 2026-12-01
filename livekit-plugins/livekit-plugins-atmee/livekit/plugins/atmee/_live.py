@@ -137,6 +137,13 @@ class CauseurLink:
             self._pending.append(event)
         return False
 
+    def drop_pending(self, predicate: Callable[[dict[str, Any]], bool]) -> None:
+        """Forget the events kept for the next session that ``predicate``
+        picks: their sender sends the next session what it needs itself."""
+        kept = [event for event in self._pending if not predicate(event)]
+        self._pending.clear()
+        self._pending.extend(kept)
+
     async def reconnect(self) -> None:
         """End the session in use, so the next one is reserved (with the
         avatar session id and settings as they are now). Not counted as a

@@ -15,6 +15,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import os
 import time
@@ -33,6 +34,7 @@ from livekit.agents import (
     NotGivenOr,
     get_job_context,
 )
+from livekit.agents.utils import is_given
 from livekit.agents.voice.avatar import AvatarSession as BaseAvatarSession, DataStreamAudioOutput
 from livekit.agents.voice.io import AudioOutput
 from livekit.agents.voice.room_io import ATTRIBUTE_PUBLISH_ON_BEHALF
@@ -398,6 +400,11 @@ class AvatarSession(
         self._emotion: str | None = None
         self._early_events: list[dict[str, Any]] = []
         self._sends: set[asyncio.Task[Any]] = set()
+        # An Atmee voice of this avatar in the agent session (text mode's TTS),
+        # whose speech sessions are linked to this one; and voices of another
+        # avatar already warned about.
+        self._voice: Any = None
+        self._warned_voices: set[int] = set()
 
     @property
     def avatar_identity(self) -> str:
@@ -465,8 +472,53 @@ class AvatarSession(
             await link.send(emotion_event(self._emotion), keep=False)
 
     def _on_face_event(self, event: dict[str, Any]) -> None:
-        if event.get("type") == "causeur.avatar.prompt" and self._relay is not None:
-            self._relay.prompt(event.get("blob"))
+        if event.get("type") == "causeur.avatar.prompt":
+            self._relay_prompt(event.get("blob"))
+
+    def _relay_prompt(self, blob: Any) -> None:
+        """A sealed prompt from any of this avatar's speech sessions."""
+        if self._relay is not None and not self._closed:
+            self._relay.prompt(blob)
+
+    def _find_voice(self, agent_session: AgentSession[Any]) -> None:
+        """Link the Atmee voice the agent speaks with, if it is this avatar's:
+        at the start, and again after each handoff to another agent."""
+        from .tts import TTS as AtmeeTTS
+
+        candidates: list[Any] = []
+        with contextlib.suppress(Exception):
+            agent_tts = agent_session.current_agent.tts
+            if is_given(agent_tts):
+                candidates.append(agent_tts)
+        candidates.append(getattr(agent_session, "tts", None))
+        voice = next((c for c in candidates if isinstance(c, AtmeeTTS)), None)
+        if voice is not None and voice.avatar_id != self._avatar_id:
+            if id(voice) not in self._warned_voices:
+                self._warned_voices.add(id(voice))
+                logger.warning(
+                    "the agent's Atmee voice is another avatar's: the face only lip-syncs, "
+                    "since prompts fit only the avatar they were written for",
+                    extra={"avatar_id": self._avatar_id, "voice_avatar_id": voice.avatar_id},
+                )
+            voice = None
+        if voice is self._voice:
+            return
+        if self._voice is not None:
+            self._voice._attach_face(None)
+        self._voice = voice
+        if voice is not None:
+            voice._attach_face(self)
+            if not _aligned_transcript(agent_session):
+                logger.warning(
+                    "captions and the chat history include the avatar's tags unless the "
+                    "session takes them from the TTS: AgentSession(use_tts_aligned_transcript=True)"
+                )
+
+    def _on_conversation_item(self, ev: Any) -> None:
+        item = getattr(ev, "item", None)
+        agent_session = self._audio_agent_session or self._agent_session_for_events
+        if getattr(item, "type", None) == "agent_handoff" and agent_session is not None:
+            self._find_voice(agent_session)
 
     def _report_playback(self, ack: dict[str, Any]) -> None:
         link = self._events_link
@@ -476,11 +528,15 @@ class AvatarSession(
 
     def _on_playback_started(self, _: Any) -> None:
         self._report.started()
+        if self._voice is not None:
+            self._voice._face_started()
 
     def _on_playback_finished(self, ev: Any) -> None:
-        self._report.finished(
-            float(getattr(ev, "playback_position", 0.0)), bool(getattr(ev, "interrupted", False))
-        )
+        position = float(getattr(ev, "playback_position", 0.0))
+        interrupted = bool(getattr(ev, "interrupted", False))
+        self._report.finished(position, interrupted)
+        if self._voice is not None:
+            self._voice._face_finished(position, interrupted)
 
     def _spawn(self, coro: Any) -> None:
         task = asyncio.ensure_future(coro)
@@ -679,6 +735,8 @@ class AvatarSession(
         self._previous_audio_tail = _last_sink(self._previous_audio)
         self._relay = PromptRelay(room, self._avatar_participant_identity)
         self._route_audio_to_avatar(agent_session, room)
+        self._find_voice(agent_session)
+        agent_session.on("conversation_item_added", self._on_conversation_item)
         early, self._early_events = self._early_events, []
         for event in early:
             self._send_event(event)
@@ -1026,7 +1084,13 @@ class AvatarSession(
             self._watch_task = None
         if self._agent_session_for_events is not None:
             self._agent_session_for_events.off("close", self._on_agent_session_close)
+            self._agent_session_for_events.off(
+                "conversation_item_added", self._on_conversation_item
+            )
             self._agent_session_for_events = None
+        voice, self._voice = self._voice, None
+        if voice is not None:
+            voice._attach_face(None)
         if self._audio_output is not None:
             # nothing plays the agent's audio once the avatar is removed
             self._audio_output.avatar_lost()
@@ -1055,3 +1119,13 @@ def _last_sink(audio: AudioOutput | None) -> AudioOutput | None:
     while audio is not None and audio.next_in_chain is not None:
         audio = audio.next_in_chain
     return audio
+
+
+def _aligned_transcript(agent_session: AgentSession[Any]) -> bool:
+    with contextlib.suppress(Exception):
+        agent_value = agent_session.current_agent.use_tts_aligned_transcript
+        if is_given(agent_value):
+            return bool(agent_value)
+    with contextlib.suppress(Exception):
+        return bool(agent_session.options.use_tts_aligned_transcript)
+    return False

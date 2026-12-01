@@ -45,6 +45,7 @@ from .api import (
     SpeechSessionInfo,
 )
 from .avatar import AvatarSession
+from .tts import TTS
 from .version import __version__
 
 __all__ = [
@@ -63,6 +64,7 @@ __all__ = [
     "AvatarSession",
     "AvatarSessionInfo",
     "AvatarVersion",
+    "TTS",
     "SpeechSessionInfo",
     "__version__",
 ]
