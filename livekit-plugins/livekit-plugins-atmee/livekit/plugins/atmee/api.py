@@ -24,6 +24,7 @@ never reaches a browser.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import io
 import json as jsonlib
 import mimetypes
@@ -59,6 +60,9 @@ AvatarEngine = Literal["v1", "v2", "v2hd"]
 
 # Deprecated: kept for code written against earlier releases.
 AvatarVersion = Literal["v1", "v2"]
+# What a speech session does: speech-to-speech, the agent's face events
+# (render-only), or voicing the agent's text.
+SpeechMode = Literal["speech", "render", "text"]
 SUPPORTED_AVATAR_VERSIONS: frozenset[str] = frozenset(get_args(AvatarVersion))
 
 # Overall budget of the start call, by the avatar's generation. A v1 start is
@@ -75,6 +79,8 @@ _START_TOTAL_TIMEOUT: dict[str, dict[str, float]] = {
 # interrupted start) when the server gives no Retry-After, and the bounds on
 # what it gives.
 _WARMING_RETRY_DEFAULT = 5.0
+# How often a start waiting for its avatar to join reads the session.
+_JOIN_POLL_INTERVAL = 1.0
 _WARMING_RETRY_BOUNDS = (1.0, 30.0)
 # Engines whose avatars render a selected take (`v2pro` is V2 HD's former name).
 _V2_ENGINES = frozenset({"v2", "v2hd", "v2pro"})
@@ -272,6 +278,24 @@ class AvatarSessionInfo:
 
 
 @dataclass
+class SpeechSessionInfo:
+    """The ``201`` body of ``POST /v1/speech_sessions``: where to connect, and
+    the one-time ``token`` that admits the connection (valid 60 seconds)."""
+
+    session_id: str
+    url: str
+    token: str = field(repr=False)
+    duration_seconds: int = 0
+    raw: dict[str, Any] = field(default_factory=dict, repr=False)
+    mode: str | None = None
+    """What the session does (``speech``, ``render`` or ``text``), when the
+    start named a mode or a link; None for today's speech-to-speech."""
+    avatar_session_id: str | None = None
+    """The avatar session the session is linked to; None when it is not
+    linked, and then no prompts are sealed for any renderer."""
+
+
+@dataclass
 class AvatarInfo:
     """What ``GET /v1/avatars/{avatarId}`` reports about an avatar.
 
@@ -289,10 +313,14 @@ class AvatarInfo:
 
     @property
     def ready(self) -> bool:
-        """Whether it can be rendered: built, and for a v2 avatar, serving a take."""
-        ready_to_chat = self.raw.get("readyToChat")
-        if isinstance(ready_to_chat, bool):
-            return ready_to_chat
+        """Whether it can be rendered: built, and for a v2 avatar, serving a take.
+
+        ``readyToChat`` is not enough on its own: a render-only avatar (one
+        made from a portrait alone) is never ready to *chat*, having no
+        persona or voice, yet renders as soon as it is built.
+        """
+        if self.raw.get("readyToChat") is True:
+            return True
         if self.status != "ready":
             return False
         return self.engine not in _V2_ENGINES or bool(self.raw.get("servingCandidateId"))
@@ -350,6 +378,7 @@ class AtmeeAPI:
         wait_for: WaitFor = "initializing",
         avatar_version: NotGivenOr[str] = NOT_GIVEN,
         stop: asyncio.Event | None = None,
+        replaces_session_id: str | None = None,
     ) -> AvatarSessionInfo:
         """Render ``avatar_id`` into the room ``livekit_token`` grants.
 
@@ -358,7 +387,11 @@ class AtmeeAPI:
         ``roomJoin`` grant for your room, and the ``lk.publish_on_behalf``
         attribute naming your agent (:class:`AvatarSession` does this for
         you). Returns as soon as the rendering worker acknowledged the start,
-        or once the avatar joined with ``wait_for="avatar_joined"``.
+        or once the avatar joined with ``wait_for="avatar_joined"``: the start
+        is then acknowledged at once and the session read until its avatar is
+        in the room (a request held open that long would outlast the proxies
+        in front of the API). A session whose avatar does not join in time,
+        or fails first, is ended before this raises.
 
         Any avatar renders as what it is, v1 or v2; the request names no
         generation. The call first reads the avatar's generation to know how
@@ -372,6 +405,14 @@ class AtmeeAPI:
         ``AtmeeException`` with ``code="closed"`` instead of asking again. A
         request already sent is still awaited, since it may open a session
         that must then be ended.
+
+        ``replaces_session_id`` names one of your avatar sessions of the same
+        avatar, live or ended, that this one replaces (a renderer your agent
+        lost): the new renderer then opens the sealed prompts of the speech
+        sessions linked to the old one. Not yours: ``404
+        avatar_session_not_found``; another avatar's: ``422
+        replaces_other_avatar``; already replaced: ``409
+        avatar_session_replaced``. Nothing is reserved on any of these.
         """
         _check_wait_for(wait_for)
         _warn_avatar_version(avatar_version)
@@ -386,9 +427,14 @@ class AtmeeAPI:
             payload["maxDurationSeconds"] = int(max_duration_seconds)
         if metadata:
             payload["metadata"] = metadata
-        params: dict[str, str] | None = (
-            {"waitFor": wait_for} if wait_for != "initializing" else None
-        )
+        if replaces_session_id:
+            payload["replacesSessionId"] = replaces_session_id
+        # `?waitFor=avatar_joined` is never sent: it holds the request open
+        # until the avatar joins, minutes for a v2 avatar's first start, and
+        # the proxies in front of the API cut a response off after 120 s
+        # (HTTP 524), leaving a session that may be open with no id to end
+        # it by. The start is acknowledged at once instead, and the join is
+        # waited for by reading the session (_wait_until_joined).
         # Never retried on a timeout or a 5xx: the POST reserves and bills a
         # session as soon as the server accepts it, so asking again could open
         # a second render for the same room. Only the answers that say nothing
@@ -405,7 +451,6 @@ class AtmeeAPI:
                     "POST",
                     "/v1/avatar_sessions",
                     json=payload,
-                    params=params,
                     retry=False,
                     total_timeout=max(1.0, deadline - loop.time()),
                 )
@@ -420,20 +465,14 @@ class AtmeeAPI:
                     extra={"code": e.code, "retry_in": pause},
                 )
                 # nothing is reserved while waiting: a stop ends the wait at once
-                if stop is None:
-                    await asyncio.sleep(pause)
-                else:
-                    try:
-                        await asyncio.wait_for(stop.wait(), timeout=pause)
-                    except asyncio.TimeoutError:
-                        pass
+                await _pause(stop, pause)
         session_id = data.get("sessionId")
         if not isinstance(session_id, str) or not session_id:
             raise AtmeeException(
                 f"the Atmee API accepted the avatar session but returned no sessionId: {data!r}",
                 code="invalid_response",
             )
-        return AvatarSessionInfo(
+        info = AvatarSessionInfo(
             session_id=session_id,
             status=str(data.get("status", "")),
             avatar_participant_identity=str(data.get("avatarParticipantIdentity", "")),
@@ -442,6 +481,71 @@ class AtmeeAPI:
             max_duration_seconds=int(data.get("maxDurationSeconds") or 0),
             raw=data,
         )
+        if wait_for == "avatar_joined" and info.status != "avatar_joined":
+            await self._wait_until_joined(info, deadline=deadline, stop=stop)
+        return info
+
+    async def _wait_until_joined(
+        self, info: AvatarSessionInfo, *, deadline: float, stop: asyncio.Event | None
+    ) -> None:
+        """Wait, reading the session, until its avatar is in the room.
+
+        The session is open from here on: whatever ends the wait other than
+        the join (the session failing, ``stop``, the budget running out) ends
+        it before raising, so no render is left billing with nobody to end it.
+        """
+        loop = asyncio.get_running_loop()
+        error: AtmeeException | None = None
+        while True:
+            try:
+                status = await self.get_avatar_session(info.session_id)
+            except AtmeeConnectionError:
+                status = {}  # a missed read is not a failed start: read again
+            except AtmeeException as e:
+                error = e
+                break
+            if status.get("avatarJoinedAt"):
+                info.status = "avatar_joined"
+                return
+            state = status.get("status")
+            if state in ("completed", "failed"):
+                code = status.get("failureCode") or status.get("endReason") or str(state)
+                error = AtmeeStatusError(
+                    f"the avatar session ended before the avatar joined ({code})",
+                    status_code=409,
+                    code=str(code),
+                    body=status,
+                    retryable=False,
+                )
+                break
+            if stop is not None and stop.is_set():
+                error = AtmeeException(
+                    "the avatar session start was stopped before the avatar joined",
+                    code="closed",
+                )
+                break
+            remaining = deadline - loop.time()
+            if remaining <= 0:
+                error = AtmeeException(
+                    "the avatar did not join the room in time; it joins once your agent is "
+                    "in the room",
+                    code="avatar_join_timeout",
+                    retryable=True,
+                )
+                break
+            await _pause(stop, min(_JOIN_POLL_INTERVAL, remaining))
+        await self._end_quietly(info.session_id)
+        raise error
+
+    async def _end_quietly(self, session_id: str) -> None:
+        try:
+            await self.end_avatar_session(session_id)
+        except Exception as e:
+            logger.warning(
+                "failed to end an atmee avatar session that did not start as asked; the "
+                "session ceiling will settle it",
+                extra={"session_id": session_id, "error": str(e)},
+            )
 
     async def _start_budget(self, avatar_id: str, wait_for: WaitFor) -> float:
         """How long a start of ``avatar_id`` may take, from its generation."""
@@ -476,6 +580,75 @@ class AtmeeAPI:
     async def get_avatar_session(self, session_id: str) -> dict[str, Any]:
         return await self._request("GET", f"/v1/avatar_sessions/{session_id}")
 
+    # --- speech sessions -----------------------------------------------------
+
+    async def create_speech_session(
+        self,
+        avatar_id: str,
+        *,
+        max_duration_seconds: int | None = None,
+        language: str | None = None,
+        settings: dict[str, Any] | None = None,
+        mode: SpeechMode | None = None,
+        avatar_session_id: str | None = None,
+    ) -> SpeechSessionInfo:
+        """Reserve a speech-to-speech session with ``avatar_id``'s persona and voice.
+
+        Answers with the WebSocket ``url`` and a ``token`` that admits one
+        connection within 60 seconds; :class:`~livekit.plugins.atmee.realtime.RealtimeModel`
+        does this for every connection it opens. ``settings`` pins
+        ``session.start`` fields from your backend (``persona``, ``facts``,
+        ``welcome``, ...): the client can no longer set them. Billed by the
+        minute once connected; a session nobody connects to costs nothing.
+        Never retried: each call reserves a session.
+
+        ``mode`` is what the session does: ``"speech"`` (speech-to-speech, the
+        default), ``"render"`` (the agent's emotion and gesture events in,
+        sealed prompts out; not billed) or ``"text"`` (it voices your agent's
+        text). ``avatar_session_id`` links it to one of your live avatar
+        sessions, whose renderer the avatar's prompts are then sealed for; the
+        answer echoes it (:attr:`SpeechSessionInfo.avatar_session_id`) only
+        when the session is linked.
+        """
+        payload: dict[str, Any] = {"avatarId": avatar_id}
+        if mode is not None:
+            payload["mode"] = mode
+        if avatar_session_id:
+            payload["avatarSessionId"] = avatar_session_id
+        if max_duration_seconds is not None:
+            payload["maxDurationSeconds"] = int(max_duration_seconds)
+        if language:
+            payload["language"] = language
+        if settings:
+            payload["settings"] = settings
+        data = await self._request("POST", "/v1/speech_sessions", json=payload, retry=False)
+        session_id, url, token = data.get("sessionId"), data.get("url"), data.get("token")
+        if not all(isinstance(v, str) and v for v in (session_id, url, token)):
+            raise AtmeeException(
+                "the Atmee API accepted the speech session but returned no url or token",
+                code="invalid_response",
+            )
+        return SpeechSessionInfo(
+            session_id=str(session_id),
+            url=str(url),
+            token=str(token),
+            duration_seconds=int(data.get("actualDurationSeconds") or 0),
+            mode=str(data["mode"]) if isinstance(data.get("mode"), str) else None,
+            avatar_session_id=(
+                str(data["avatarSessionId"])
+                if isinstance(data.get("avatarSessionId"), str)
+                else None
+            ),
+            raw={k: v for k, v in data.items() if k != "token"},
+        )
+
+    async def end_speech_session(self, session_id: str) -> dict[str, Any]:
+        """End a speech session now. Idempotent."""
+        return await self._request("POST", f"/v1/speech_sessions/{session_id}/end")
+
+    async def get_speech_session(self, session_id: str) -> dict[str, Any]:
+        return await self._request("GET", f"/v1/speech_sessions/{session_id}")
+
     # --- avatars -----------------------------------------------------------
 
     async def create_avatar(
@@ -505,14 +678,11 @@ class AtmeeAPI:
           the background, which takes minutes: :meth:`wait_until_ready`
           before rendering it.
 
-        ``avatar_version`` is the older name of ``engine``.
+        ``avatar_version`` is accepted for code written against earlier
+        releases and ignored, as it always was: ``engine`` picks the engine.
         """
-        chosen: str = "v1"
-        if is_given(engine):
-            chosen = engine
-        elif is_given(avatar_version):
-            _warn_avatar_version(avatar_version)
-            chosen = avatar_version
+        _warn_avatar_version(avatar_version)
+        chosen: str = engine if is_given(engine) else "v1"
         if chosen == "v2pro":
             chosen = "v2hd"  # V2 HD's former name
         if chosen not in get_args(AvatarEngine):
@@ -562,7 +732,13 @@ class AtmeeAPI:
             created = await self._request(
                 "POST", "/v1/avatars", data=form, retry=False, total_timeout=300.0
             )
-        return str(created.get("avatarId") or created.get("id") or "")
+        avatar_id = created.get("avatarId") or created.get("id")
+        if not isinstance(avatar_id, str) or not avatar_id:
+            raise AtmeeException(
+                f"the Atmee API accepted the avatar but returned no id: {created!r}",
+                code="invalid_response",
+            )
+        return avatar_id
 
     async def _asset(
         self, kind: str, asset: str | Path | bytes, content_type: str | None
@@ -598,7 +774,16 @@ class AtmeeAPI:
                     raise AtmeeException(
                         f"could not download {url}: HTTP {response.status}", code="fetch_failed"
                     )
-                blob = await response.content.read(limit + 1)
+                # read() returns what has arrived so far, not the whole body:
+                # gather it, and stop once it is larger than allowed
+                chunks: list[bytes] = []
+                size = 0
+                async for chunk in response.content.iter_chunked(64 * 1024):
+                    chunks.append(chunk)
+                    size += len(chunk)
+                    if size > limit:
+                        break
+                blob = b"".join(chunks)
                 ctype = response.headers.get("Content-Type", "").split(";")[0].strip() or None
         except (aiohttp.ClientError, asyncio.TimeoutError) as e:
             raise AtmeeConnectionError(f"could not download {url}: {e}") from e
@@ -754,6 +939,15 @@ class AtmeeAPI:
 
 
 _LOOPBACK_HOSTS = {"localhost", "127.0.0.1", "::1"}
+
+
+async def _pause(stop: asyncio.Event | None, seconds: float) -> None:
+    """Wait ``seconds``, or until ``stop`` is set."""
+    if stop is None:
+        await asyncio.sleep(seconds)
+        return
+    with contextlib.suppress(asyncio.TimeoutError):
+        await asyncio.wait_for(stop.wait(), timeout=seconds)
 
 
 def _check_api_url(url: str) -> None:

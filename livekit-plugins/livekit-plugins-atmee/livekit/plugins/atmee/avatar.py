@@ -15,6 +15,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import os
 import time
@@ -32,14 +33,23 @@ from livekit.agents import (
     APIConnectOptions,
     NotGivenOr,
     get_job_context,
+    utils,
 )
 from livekit.agents.voice.avatar import AvatarSession as BaseAvatarSession, DataStreamAudioOutput
-from livekit.agents.voice.io import AudioOutput
+from livekit.agents.voice.io import AudioOutput, AudioOutputCapabilities
 from livekit.agents.voice.room_io import ATTRIBUTE_PUBLISH_ON_BEHALF
 
+from ._face import (
+    PLAYBACK_RATE,
+    FaceConnection,
+    PromptRelay,
+    emotion_event,
+    gesture_event,
+)
 from .api import (
     AtmeeAPI,
     AtmeeException,
+    AtmeeStatusError,
     AvatarSessionInfo,
     WaitFor,
     _check_wait_for,
@@ -71,6 +81,30 @@ _MAX_REPLACEMENTS = 3
 _REPLACEMENT_WINDOW = 600.0
 # No replacement is asked for with less of the session's ceiling left.
 _MIN_REPLACEMENT_SECONDS = 60.0
+# The answers to a replacement that names the session it replaces which say
+# the link cannot be made (and reserve nothing): it is asked for again unlinked.
+_UNLINKABLE = frozenset(
+    {"avatar_session_not_found", "replaces_other_avatar", "avatar_session_replaced"}
+)
+
+
+class _SilentSink(AudioOutput):
+    """The agent session's audio output while Causeur plays the speech-to-speech
+    model's audio on the avatar itself: the agent's replies are words alone,
+    and nothing the agent session does to its output (an interruption's clear)
+    reaches the avatar, whose turn-taking is Causeur's."""
+
+    def __init__(self) -> None:
+        super().__init__(label="AtmeeDirected", capabilities=AudioOutputCapabilities(pause=False))
+
+    async def capture_frame(self, frame: rtc.AudioFrame) -> None:
+        pass  # the agent has no audio of its own here
+
+    def flush(self) -> None:
+        pass
+
+    def clear_buffer(self) -> None:
+        pass
 
 
 class _AvatarAudioOutput(DataStreamAudioOutput):
@@ -113,6 +147,13 @@ class _AvatarAudioOutput(DataStreamAudioOutput):
             self._segment_started_at = None
         for resampled in self._to_sample_rate(frame):
             await super().capture_frame(resampled)
+
+    async def wait_ready(self) -> None:
+        """Until the avatar can take what the agent says: it is in the room
+        with its video published."""
+        if self._start_atask is None:
+            self._start_atask = asyncio.create_task(self._start_task())
+        await asyncio.shield(self._start_atask)
 
     def _to_sample_rate(self, frame: rtc.AudioFrame) -> list[rtc.AudioFrame]:
         resampler = self._resampler
@@ -171,11 +212,7 @@ class _AvatarAudioOutput(DataStreamAudioOutput):
         self._lost = True
         self._resampler = None
         position = self._played_estimate()
-        writer, self._stream_writer = self._stream_writer, None
-        if writer is not None:
-            task = asyncio.create_task(self._close_stream(writer))
-            self._tasks.add(task)
-            task.add_done_callback(self._tasks.discard)
+        self._drop_writer()
         # segments already flushed get no receipt now; the open one is
         # finished once it is flushed (_flush_lost)
         flushed = self._pending_playback_count - (1 if self._capturing else 0)
@@ -183,6 +220,13 @@ class _AvatarAudioOutput(DataStreamAudioOutput):
             self._lost_position, self._lost_pushed, self._lost_cleared = position, 0.0, False
         for _ in range(max(flushed, 0)):
             self.on_playback_finished(playback_position=position, interrupted=True)
+
+    def _drop_writer(self) -> None:
+        writer, self._stream_writer = self._stream_writer, None
+        if writer is not None:
+            task = asyncio.create_task(self._close_stream(writer))
+            self._tasks.add(task)
+            task.add_done_callback(self._tasks.discard)
 
     async def _close_stream(self, writer: rtc.ByteStreamWriter) -> None:
         try:
@@ -204,12 +248,7 @@ class _AvatarAudioOutput(DataStreamAudioOutput):
 
     def _flush_lost(self) -> None:
         AudioOutput.flush(self)
-        writer, self._stream_writer = self._stream_writer, None
-        if writer is not None:
-            # opened by a capture that was under way when the avatar was lost
-            task = asyncio.create_task(self._close_stream(writer))
-            self._tasks.add(task)
-            task.add_done_callback(self._tasks.discard)
+        self._drop_writer()  # opened by a capture under way when the avatar was lost
         if not self._capturing:
             return
         self._capturing = False
@@ -270,6 +309,23 @@ class AvatarSession(
 
     Also emits ``avatar_disconnected`` (the ``rtc.RemoteParticipant``)
     whenever the avatar participant leaves the room while the session runs.
+
+    The agent sets the avatar's emotion and asks for gestures with
+    :meth:`set_emotion` and :meth:`gesture`. Atmee writes the prompts the
+    renderer draws from them and seals them for it; the plugin relays them
+    unread. The first call opens a render-only Atmee speech session for the
+    avatar, which is not billed; an agent that never calls them opens none.
+
+    When the agent speaks with an :class:`~livekit.plugins.atmee.TTS` of the
+    same avatar (the session's, or the current agent's own, followed across
+    handoffs), the avatar is that voice's face: the reply's tags and the
+    events above go through the voice's speech session, and no render-only
+    one is opened. A voice of another avatar gets one warning, and the face
+    then only lip-syncs: prompts fit only the avatar they were written for.
+    The same holds for a :class:`~livekit.plugins.atmee.realtime.RealtimeModel`
+    of the same avatar: its speech sessions are linked to this one and direct
+    the face, and its audio is played on the avatar as Atmee paces it, while
+    the agent session's audio output is silent.
     """
 
     def __init__(
@@ -386,6 +442,36 @@ class AvatarSession(
         self._last_beat: float | None = None
         self._beat_heard = asyncio.Event()
         self._watch_task: asyncio.Task[None] | None = None
+        # The face: the sealed prompts' relay to the renderer, the render-only
+        # speech session the agent's events go to (opened on first use), the
+        # emotion last asked for (sent first to a new speech session), and the
+        # agent's playback as that session is told it.
+        self._relay: PromptRelay | None = None
+        self._face: FaceConnection | None = None
+        self._face_closes: set[asyncio.Task[None]] = set()
+        self._emotion: str | None = None
+        self._output_changed = asyncio.Event()
+        self._observed_output: _AvatarAudioOutput | None = None
+        self._playbacks = 0
+        self._delivery: tuple[int, int, str] | None = None  # (generation, id, playback)
+        self._deliveries = (0, 0)  # (generation, last id)
+        # the agent's Atmee voice this avatar is the face of, and the voices
+        # of another avatar already warned about
+        self._voice: Any = None
+        self._mismatched: Any = None
+        # the agent's Atmee speech-to-speech model of the same avatar, and its
+        # speech session that directs the face (Causeur plays its audio on the
+        # avatar, and the agent session's audio output is silent meanwhile)
+        self._model: Any = None
+        self._mismatched_model: Any = None
+        self._directing: Any = None
+        self._silent = _SilentSink()
+        # whether the agent session's audio output was on before it was
+        # turned off for Causeur's playback (None: it was not turned off)
+        self._agent_audio_was_enabled: bool | None = None
+        self._muted_session: AgentSession[Any] | None = None
+        # lost, and not replaced: nothing links to it any more
+        self._gone = False
 
     @property
     def avatar_identity(self) -> str:
@@ -394,6 +480,289 @@ class AvatarSession(
     @property
     def provider(self) -> str:
         return "atmee"
+
+    def set_emotion(self, emotion: str) -> None:
+        """Show ``emotion`` from now on, until the next one.
+
+        One of the 33 emotions Atmee's avatars show (``neutral``, ``calm``,
+        ``amused``, ``happy``, ``sad``, ...: ``atmee.EMOTIONS``); anything
+        else raises ``ValueError``. Its prompt shows about 2 seconds after the
+        call. Called before :meth:`start`, it applies once the avatar is in.
+        """
+        event = emotion_event(emotion)
+        self._emotion = emotion
+        self._send_face_event(event)
+
+    def gesture(self, gesture: str, *, seconds: float | None = None) -> None:
+        """Make the avatar do ``gesture`` now: a few free, short words
+        (``"waves hello"``, ``"nods slowly"``), at most 200 characters, for
+        ``seconds`` (more than 0, at most 20; 3 by default). Its moves show
+        about 2 seconds after the call. Before :meth:`start`, or once the
+        avatar is gone, it does nothing.
+        """
+        event = gesture_event(gesture, seconds)
+        if self.session_id is None or self._closed:
+            logger.debug("no atmee avatar to show a gesture on; it is dropped")
+            return
+        self._send_face_event(event)
+
+    def _plays_voice(self) -> bool:
+        """Whether this avatar's output is what the agent speaks through,
+        and so says where playback stops."""
+        return self._audio_output is not None
+
+    def _send_face_event(self, event: dict[str, Any]) -> None:
+        if self._closed:
+            return
+        if self._voice is not None:
+            self._voice._send_event(event)  # the voice's speech session writes the face
+            return
+        if self._model is not None and self._model._send_event(event):
+            return  # the model's speech session writes the face
+        if self._mismatched is not None:
+            return  # a voice of another avatar: the face only lip-syncs
+        face = self._ensure_face()
+        if face is not None:
+            face.send(event)
+
+    def _ensure_face(self) -> FaceConnection | None:
+        """The render-only speech session the agent's events go to: opened
+        once the render started, on the first event."""
+        if self._face is not None or self.session_id is None or self._relay is None:
+            return None if self._face is None or self._face.stopped else self._face
+        self._face = FaceConnection(
+            self._api,
+            avatar_id=self._avatar_id,
+            mode="render",
+            link=lambda: self.session_id,
+            relay=self._relay,
+            on_connected=self._face_connected,
+            max_duration_seconds=self._max_duration_seconds,
+        )
+        self._face.start()
+        return self._face
+
+    def _face_connected(self, reconnect: bool) -> list[dict[str, Any]]:
+        """A render-only speech session started: a new one is first told the
+        emotion the agent last asked for."""
+        self._delivery = None
+        if reconnect and self._face is not None:
+            # receipts of the last session's deliveries mean nothing to this one
+            self._face.drop_queued(lambda m: m.get("type") == "causeur.playback.ack")
+        if reconnect and self._emotion is not None:
+            return [emotion_event(self._emotion)]
+        return []
+
+    async def _renderer_ready(self) -> None:
+        """Until a renderer is in the room to take a sealed prompt."""
+        while True:
+            output = self._audio_output
+            if output is not None and not output._lost:
+                await output.wait_ready()
+                if output is self._audio_output:
+                    return
+                continue
+            self._output_changed.clear()
+            await self._output_changed.wait()
+
+    # The agent's Atmee voice, whose face this avatar is.
+
+    def _find_voice(self, agent_session: AgentSession[Any]) -> None:
+        """Be the face of the agent's Atmee TTS or speech-to-speech model, if
+        it has one: the current agent's own, or the session's."""
+        agent = None
+        with contextlib.suppress(Exception):
+            agent = agent_session.current_agent
+        self._find_model(agent_session, agent)
+        self._find_tts(agent_session, agent)
+
+    def _find_model(self, agent_session: AgentSession[Any], agent: Any) -> None:
+        from .realtime import RealtimeModel
+
+        model = _agent_or_session(agent_session, agent, "llm")
+        if not isinstance(model, RealtimeModel):
+            model = None
+        if model is not None and model.avatar_id != self._avatar_id:
+            if model is not self._mismatched_model:
+                self._mismatched_model = model
+                logger.warning(
+                    "the agent speaks with an Atmee speech-to-speech model of another avatar "
+                    "than this avatar session's; the avatar only lip-syncs",
+                    extra={"model_avatar_id": model.avatar_id, "avatar_id": self._avatar_id},
+                )
+            model = None
+        if model is self._model:
+            return
+        if self._model is not None:
+            self._model._detach(self)
+        self._model = model
+        if model is not None:
+            model._attach(self)
+
+    def _find_tts(self, agent_session: AgentSession[Any], agent: Any) -> None:
+        from .tts import TTS
+
+        voice = _agent_or_session(agent_session, agent, "tts")
+        if not isinstance(voice, TTS):
+            voice = None
+        if voice is self._voice or (voice is not None and voice is self._mismatched):
+            return
+        if self._voice is not None:
+            self._voice._detach(self)
+            self._voice = None
+        self._mismatched = None
+        if voice is None:
+            return
+        if voice.avatar_id != self._avatar_id:
+            self._mismatched = voice
+            logger.warning(
+                "the agent speaks with an Atmee voice of another avatar than this avatar "
+                "session's; the avatar only lip-syncs (its emotions and gestures fit only the "
+                "avatar they were written for)",
+                extra={"voice_avatar_id": voice.avatar_id, "avatar_id": self._avatar_id},
+            )
+            return
+        self._voice = voice
+        voice._attach(self)
+        self._check_transcript_option(agent_session)
+
+    def _check_transcript_option(self, agent_session: AgentSession[Any]) -> None:
+        options = getattr(agent_session, "options", None)
+        if options is not None and getattr(options, "use_tts_aligned_transcript", None) is not True:
+            logger.warning(
+                "set use_tts_aligned_transcript=True on the agent session: without it, captions "
+                "and the chat history show the avatar's tags"
+            )
+
+    def _speech_directing(self, session: Any, directing: bool) -> None:
+        """The model's speech ``session`` starts, or stops, directing the
+        face: Causeur then plays its audio on the avatar itself, and the agent
+        session's audio output is silent meanwhile."""
+        if directing:
+            if self._directing is not None and self._directing is not session:
+                self._directing.player.sink = None
+            self._directing = session
+            output = self._audio_output
+            playing = output is not None and not output._lost
+            session.player.sink = output if playing else None
+            session.deliveries.set_receipts(playing)
+            self._silence_agent(True)
+            face, self._face = self._face, None
+            if face is not None:
+                # one director for the face: the render-only session ends
+                # held until done: the loop keeps only a weak reference to a task
+                task = asyncio.create_task(face.aclose())
+                self._face_closes.add(task)
+                task.add_done_callback(self._face_closes.discard)
+            if self._emotion is not None and session._emotion is None:
+                # asked for before the model was the face's
+                session.send_avatar_event(emotion_event(self._emotion))
+            return
+        if self._directing is not session:
+            return
+        self._directing = None
+        if session.player is not None:
+            session.player.sink = None
+        self._silence_agent(False)
+
+    def _silence_agent(self, silent: bool) -> None:
+        """While Causeur plays the model's audio on the avatar, the agent
+        session has no audio output of its own, as in Causeur's own client:
+        its replies are words alone, recorded as said (or as far as they were
+        shown, when interrupted), and the avatar's segments, which the agent
+        never captured, stay out of its output chain."""
+        output, agent_session = self._audio_output, self._audio_agent_session
+        if silent:
+            if agent_session is None:
+                return
+            outputs = agent_session.output
+            if output is not None and _last_sink(outputs.audio) is output:
+                outputs.replace_audio_tail(self._silent)
+            if getattr(outputs, "audio_enabled", False) and self._agent_audio_was_enabled is None:
+                self._agent_audio_was_enabled = True
+                self._muted_session = agent_session
+                outputs.set_audio_enabled(False)
+            return
+        if agent_session is not None:
+            outputs = agent_session.output
+            if output is not None and _last_sink(outputs.audio) is self._silent:
+                outputs.replace_audio_tail(output)
+        # the session turned off here, even once the avatar's output left it (a
+        # lost avatar gives the agent its voice back): its audio is on again
+        muted, self._muted_session = self._muted_session, None
+        if self._agent_audio_was_enabled and muted is not None and muted.output.audio is not None:
+            muted.output.set_audio_enabled(True)
+        self._agent_audio_was_enabled = None
+
+    def _on_conversation_item(self, ev: Any) -> None:
+        item = getattr(ev, "item", None)
+        if getattr(item, "type", None) == "agent_handoff" and self._agent_session_for_events:
+            self._find_voice(self._agent_session_for_events)
+
+    # The agent's playback, as a render-only speech session is told it: each
+    # segment the renderer plays is a delivery the plugin numbers itself.
+
+    def _observe_output(self, output: _AvatarAudioOutput | None) -> None:
+        previous = self._observed_output
+        if previous is not None:
+            previous.off("playback_started", self._on_playback_started)
+            previous.off("playback_finished", self._on_playback_finished)
+        self._observed_output = output
+        if output is not None:
+            output.on("playback_started", self._on_playback_started)
+            output.on("playback_finished", self._on_playback_finished)
+        self._output_changed.set()
+
+    def _on_playback_started(self, _: Any) -> None:
+        if self._directing is not None:
+            self._directing.deliveries.segment_started()
+            return
+        if self._voice is not None:
+            self._voice._segment_started()
+            return
+        face = self._face
+        if face is None or not face.connected:
+            return
+        generation, last = self._deliveries
+        delivery = last + 1 if generation == face.generation else 1
+        self._deliveries = (face.generation, delivery)
+        self._playbacks += 1
+        playback = f"agent-{self._playbacks}"
+        self._delivery = (face.generation, delivery, playback)
+        face.send_now(
+            {
+                "type": "causeur.playback.ack",
+                "delivery_id": delivery,
+                "playback_id": playback,
+                "start_sample": 0,
+                "status": "started",
+            }
+        )
+
+    def _on_playback_finished(self, ev: Any) -> None:
+        position = max(0.0, float(getattr(ev, "playback_position", 0.0) or 0.0))
+        interrupted = bool(getattr(ev, "interrupted", False))
+        if self._directing is not None:
+            self._directing.deliveries.segment_finished(position, interrupted)
+            return
+        if self._voice is not None:
+            self._voice._segment_finished(position, interrupted)
+            return
+        face, delivery, self._delivery = self._face, self._delivery, None
+        if face is None or delivery is None or delivery[0] != face.generation:
+            return  # never said to have started on this connection
+        face.send_now(
+            {
+                "type": "causeur.playback.ack",
+                "delivery_id": delivery[1],
+                "playback_id": delivery[2],
+                "start_sample": 0,
+                "status": "finished",
+                "played_samples": round(position * PLAYBACK_RATE),
+                "interrupted": interrupted,
+                "position_source": "renderer_reported",
+            }
+        )
 
     async def start(
         self,
@@ -562,6 +931,9 @@ class AvatarSession(
         info = request.result()
         self.session_info = info
         self.session_id = info.session_id
+        if 0 < info.max_duration_seconds < self._max_duration_seconds:
+            # the key's or the plan's limit granted less: replacements share it
+            self._max_duration_seconds = info.max_duration_seconds
         logger.info(
             "atmee avatar session started",
             extra={
@@ -579,10 +951,16 @@ class AvatarSession(
         room.on("data_received", self._on_data_received)
         self._renderer_sid = self._sid_in(room)  # with wait_for="avatar_joined", it is in
         self._watch_task = asyncio.create_task(self._watch_heartbeat())
+        self._relay = PromptRelay(room, self._avatar_participant_identity, self._renderer_ready)
 
         self._previous_audio = agent_session.output.audio
         self._previous_audio_tail = _last_sink(self._previous_audio)
         self._route_audio_to_avatar(agent_session, room)
+        agent_session.on("conversation_item_added", self._on_conversation_item)
+        self._find_voice(agent_session)
+        if self._emotion is not None:
+            # an emotion asked for before the start
+            self._send_face_event(emotion_event(self._emotion))
 
     def _token(self, ttl_seconds: float) -> str:
         """The avatar participant's join token, minted with your LiveKit secret."""
@@ -611,7 +989,7 @@ class AvatarSession(
 
     def _route_audio_to_avatar(self, agent_session: AgentSession[Any], room: rtc.Room) -> None:
         output = _AvatarAudioOutput(
-            room=room,
+            room,
             destination_identity=self._avatar_participant_identity,
             sample_rate=SAMPLE_RATE,
             wait_remote_track=rtc.TrackKind.KIND_VIDEO,
@@ -621,7 +999,22 @@ class AvatarSession(
             # the renderer it spoke to is gone; nothing will answer for it
             self._audio_output.avatar_lost()
         self._audio_output, self._audio_agent_session = output, agent_session
-        agent_session.output.replace_audio_tail(output)
+        self._observe_output(output)
+        directing = self._directing
+        agent_session.output.replace_audio_tail(self._silent if directing is not None else output)
+        if directing is not None:
+            directing.player.sink = output  # Causeur's audio goes to the new renderer
+            directing.deliveries.set_receipts(True)
+            self._silence_agent(True)
+        if self._voice is not None:
+            self._voice._set_receipts(True)
+
+    def _lost_for_good(self) -> None:
+        """No renderer will come back: the model goes on unlinked, its audio
+        the agent's again."""
+        self._gone = True
+        if self._model is not None:
+            self._model._relink()
 
     def _give_the_agent_its_voice_back(self) -> None:
         """The avatar is gone: stop waiting on it, and let the agent speak
@@ -632,7 +1025,17 @@ class AvatarSession(
         if output is None or agent_session is None:
             return
         output.avatar_lost()
+        self._delivery = None  # nothing plays it now
+        if self._directing is not None:
+            # nothing plays Causeur's audio until a renderer is back
+            self._directing.player.stop_all()
+            self._directing.player.sink = None
+            self._directing.deliveries.set_receipts(False)
         audio = agent_session.output.audio
+        if _last_sink(audio) is self._silent:
+            # back in the chain, to be swapped for the agent's own voice
+            agent_session.output.replace_audio_tail(output)
+            audio = agent_session.output.audio
         if audio is output and self._previous_audio is not None:
             # the avatar's output replaced the whole chain
             agent_session.output.audio = self._previous_audio
@@ -641,6 +1044,9 @@ class AvatarSession(
         else:
             return
         self._audio_output = self._audio_agent_session = None
+        if self._voice is not None:
+            # the agent's own output says nothing of where playback stops
+            self._voice._set_receipts(False)
         logger.info("the agent speaks with its own voice again")
 
     def _sid_in(self, room: rtc.Room) -> str | None:
@@ -670,11 +1076,9 @@ class AvatarSession(
 
     def _on_data_received(self, packet: rtc.DataPacket) -> None:
         sender = packet.participant
-        if (
-            packet.topic != _STATUS_TOPIC
-            or sender is None
-            or sender.identity != self._avatar_participant_identity
-        ):
+        if sender is None or sender.identity != self._avatar_participant_identity:
+            return
+        if packet.topic != _STATUS_TOPIC:
             return
         try:
             event = json.loads(packet.data).get("event")
@@ -708,8 +1112,12 @@ class AvatarSession(
 
     def _renderer_lost(self, why: str, *, retiring: bool = False, sid: str | None = None) -> None:
         """The renderer is gone, or retiring: replace it, or go on without it."""
-        if self._closed:
+        if self._closed or self._gone:
+            # lost for good already (avatar_lost was emitted): a dead renderer
+            # reported again, by its leaving after its heartbeat stopped
             return
+        if sid is not None and sid in self._replaced_sids:
+            return  # a renderer already replaced, saying it retires late
         if not retiring:
             # its beats are over: the next renderer's first beat arms the watch
             self._last_beat = None
@@ -729,6 +1137,7 @@ class AvatarSession(
                     extra={"session_id": self.session_id, "reason": why},
                 )
                 self._schedule_end()
+                self._lost_for_good()
                 self.emit("avatar_lost", None)
             return
         logger.warning(
@@ -773,25 +1182,50 @@ class AvatarSession(
             return
         ceiling = int(self._ceiling_left())
         self._replacements.append(asyncio.get_running_loop().time())
-        request = asyncio.ensure_future(
-            self._api.create_avatar_session(
-                self._avatar_id,
-                livekit_url=self._livekit_url,
-                livekit_token=self._token(ceiling),
-                agent_identity=self._agent_identity,
-                max_duration_seconds=ceiling,
-                metadata=self._metadata,
-                # its voice moves over only once it is in the room
-                wait_for="avatar_joined",
-                stop=self._stop_start,
+        # the replacement takes over the lost one's seal key, so it opens the
+        # prompts sealed for it; if the link cannot be made, it is asked for
+        # again on its own (a new key)
+        linked = bool(previous_session_id)
+        while True:
+            request = asyncio.ensure_future(
+                self._api.create_avatar_session(
+                    self._avatar_id,
+                    livekit_url=self._livekit_url,
+                    livekit_token=self._token(ceiling),
+                    agent_identity=self._agent_identity,
+                    max_duration_seconds=ceiling,
+                    metadata=self._metadata,
+                    # its voice moves over only once it is in the room
+                    wait_for="avatar_joined",
+                    stop=self._stop_start,
+                    replaces_session_id=previous_session_id if linked else None,
+                )
             )
-        )
-        self._start_request = request
-        # never cancelled: the render it may open could not be ended otherwise
-        await asyncio.wait({request})
-        if self._closed:
-            await self._settle_closed_start(request)
-            return
+            self._start_request = request
+            # never cancelled: the render it may open could not be ended otherwise
+            await asyncio.wait({request})
+            if self._closed:
+                if previous_session_id and not previous_ended:
+                    # the settle below ends the session the request opened, if
+                    # any, in its place: the render it replaces is ended here
+                    await self._end_session_quietly(previous_session_id)
+                await self._settle_closed_start(request)
+                return
+            error = request.exception()
+            if (
+                linked
+                and isinstance(error, AtmeeStatusError)
+                # a 422 may also be an API that does not know the field yet
+                and (error.status_code == 422 or error.code in _UNLINKABLE)
+            ):
+                logger.warning(
+                    "the replacement atmee renderer could not take over the lost one's prompts; "
+                    "starting it on its own",
+                    extra={"code": error.code},
+                )
+                linked = False
+                continue
+            break
         try:
             info = request.result()
         except Exception as e:
@@ -800,6 +1234,7 @@ class AvatarSession(
                 extra={"error": str(e)},
             )
             if not retiring:
+                self._lost_for_good()
                 self.emit("avatar_lost", e)
             # a retiring renderer plays on, and its leaving asks again
             return
@@ -812,6 +1247,21 @@ class AvatarSession(
         elif self._renderer_sid in self._replaced_sids:
             self._renderer_sid = None  # learnt when its join is reported
         self._route_audio_to_avatar(agent_session, room)
+        if self._relay is not None:
+            if linked:
+                # it opens what the lost one did: the latest of each mode first
+                self._relay.renderer_replaced()
+            else:
+                # a key of its own: what was sealed for the lost one is
+                # useless, and the agent's events need a session linked to it
+                self._relay.forget()
+                self._relay.renderer_replaced()
+                if self._face is not None and not self._face.stopped:
+                    self._face.reconnect()
+                if self._voice is not None:
+                    self._voice._relink()
+                if self._model is not None:
+                    self._model._relink(force=True)
         if previous_session_id and not previous_ended:
             # a retiring render (or a dead one whose end failed) is over now
             await self._end_session_quietly(previous_session_id)
@@ -920,11 +1370,29 @@ class AvatarSession(
             self._watch_task = None
         if self._agent_session_for_events is not None:
             self._agent_session_for_events.off("close", self._on_agent_session_close)
+            self._agent_session_for_events.off(
+                "conversation_item_added", self._on_conversation_item
+            )
             self._agent_session_for_events = None
+        if self._voice is not None:
+            self._voice._detach(self)
+            self._voice = None
+        if self._model is not None:
+            self._model._detach(self)
+            self._model = None
+        if self._directing is not None:
+            self._speech_directing(self._directing, False)
         if self._audio_output is not None:
             # nothing plays the agent's audio once the avatar is removed
             self._audio_output.avatar_lost()
+        self._observe_output(None)
+        face, self._face = self._face, None
+        relay, self._relay = self._relay, None
+        if relay is not None:
+            await relay.aclose()
         if self._start_request is not None and not self._start_request.done():
+            if face is not None:
+                await face.aclose()
             # A start is still waiting on its request, with no session to end
             # yet: once the request returns, the session it opened is ended and
             # everything here is closed (see _settle_closed_start).
@@ -932,11 +1400,21 @@ class AvatarSession(
         # Remove the avatar participant and end the render side by side, so the
         # avatar leaves at once even when the end call is slow: at job shutdown
         # the process has only a few seconds.
-        results = await asyncio.gather(super().aclose(), self._finish_end(), return_exceptions=True)
+        # the render-only speech session ends beside them
+        steps = [super().aclose(), self._finish_end()]
+        if face is not None:
+            steps.append(face.aclose())
+        results = await asyncio.gather(*steps, return_exceptions=True)
         for result in results:
             if isinstance(result, Exception):
                 logger.warning("atmee avatar session cleanup step failed", exc_info=result)
         await self._api.aclose()
+
+
+def _agent_or_session(agent_session: AgentSession[Any], agent: Any, name: str) -> Any:
+    """The agent's own ``name`` model if it has one, else the session's."""
+    own = getattr(agent, name, NOT_GIVEN) if agent is not None else NOT_GIVEN
+    return own if utils.is_given(own) and own is not None else getattr(agent_session, name, None)
 
 
 def _last_sink(audio: AudioOutput | None) -> AudioOutput | None:
