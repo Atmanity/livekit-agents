@@ -19,6 +19,7 @@ required-markers = [
 [manifest]
 members = [
     "livekit-agents",
+    "livekit-example-atmee",
     "livekit-example-avatar",
     "livekit-example-drive-thru",
     "livekit-example-expressive-agent",
@@ -2593,6 +2594,23 @@ dependencies = [
 ]
 wheels = [
     { url = "https://files.pythonhosted.org/packages/f9/af/83ec6718f4ee00a130fb4e2fca196a69099aa4a73b932afd1ac3af5cf6c2/livekit_browser-0.1.4-py3-none-any.whl", hash = "sha256:9b22edf6b349ced35381cb6f775ac2680de4d896d3986689d9f4b886d21895e6", size = 14890, upload-time = "2026-02-17T03:27:31.882Z" },
+]
+
+[[package]]
+name = "livekit-example-atmee"
+version = "0"
+source = { virtual = "examples/atmee" }
+dependencies = [
+    { name = "livekit-agents" },
+    { name = "livekit-plugins-atmee" },
+    { name = "python-dotenv" },
+]
+
+[package.metadata]
+requires-dist = [
+    { name = "livekit-agents", editable = "livekit-agents" },
+    { name = "livekit-plugins-atmee", editable = "livekit-plugins/livekit-plugins-atmee" },
+    { name = "python-dotenv", specifier = ">=1.0.0" },
 ]
 
 [[package]]
