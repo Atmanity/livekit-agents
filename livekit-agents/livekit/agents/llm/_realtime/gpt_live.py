@@ -470,6 +470,10 @@ class GPTLiveSession(
     events arrive at the estimated context-injection end; they do not mean speech has finished.
     """
 
+    # the most of the caller's audio queued while no session ran that a new session is sent,
+    # newest first; a transport whose server takes less ahead of real time lowers it
+    _max_queued_input_audio_samples = _MAX_QUEUED_INPUT_AUDIO_SAMPLES
+
     def __init__(self, duplex_model: GPTLiveModel) -> None:
         super().__init__(duplex_model)
         self._live_model = duplex_model
@@ -544,7 +548,7 @@ class GPTLiveSession(
         for event in reversed(queued):
             if isinstance(event, types.InputAudioAppendEvent):
                 samples = len(event.audio) * 3 // 4 // (2 * NUM_CHANNELS)
-                if dropped_samples or kept_samples + samples > _MAX_QUEUED_INPUT_AUDIO_SAMPLES:
+                if dropped_samples or kept_samples + samples > self._max_queued_input_audio_samples:
                     dropped_samples += samples
                     continue
                 kept_samples += samples
