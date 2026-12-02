@@ -2228,6 +2228,16 @@ def test_without_a_renderer_what_was_handed_on_counts_as_played() -> None:
     deliveries.set_receipts(False)
     assert [a["status"] for a in acks] == ["started", "finished"]
     assert _finished(acks) == [(2400, False, "renderer_reported")]
+    # audio still on the player queue (received, not yet handed on) must finish
+    # too: stop_all drops that queue without emitting
+    deliveries, acks, _ = _deliveries()
+    deliveries.set_receipts(True)
+    _delivered(deliveries, hand_on=False)
+    deliveries.end({"delivery_id": 1})
+    assert acks == []
+    deliveries.set_receipts(False)
+    assert [a["status"] for a in acks] == ["started", "finished"]
+    assert _finished(acks) == [(2400, False, "renderer_reported")]
 
 
 def test_playback_audio_out_of_order_or_at_another_rate_is_ignored() -> None:

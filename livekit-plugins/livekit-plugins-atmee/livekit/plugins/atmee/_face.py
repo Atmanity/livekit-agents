@@ -729,7 +729,15 @@ class Deliveries:
         if receipts:
             return
         for delivery in list(self._active.values()):
-            if delivery.reported or not delivery.emitted:
+            if delivery.reported:
+                continue
+            # no renderer will take what still waited to be played (e.g. still on
+            # the player queue when it was stopped): count it as handed on, so a
+            # delivery Causeur already ended can finish
+            if not delivery.clearing and delivery.handed_on < delivery.received:
+                delivery.handed_on = delivery.received
+                delivery.emitted = True
+            if not delivery.emitted:
                 continue
             if not delivery.started and not delivery.clearing:
                 delivery.started = True
