@@ -302,7 +302,9 @@ class _TextSession:
         self.deliveries.set_receipts(face is not None and face._plays_voice())
         self._connection.relay = self._relay()
         wanted = face.session_id if face is not None else None
-        if self._connection.speech_session_id is not None and wanted != self._linked_to:
+        # a session being opened (a prewarm before the face came) is
+        # relinked as well as one open
+        if self._connection.opened and wanted != self._linked_to:
             if any(not r.over for r in self._replies.values()):
                 self._reconnect_when_idle = True
             else:

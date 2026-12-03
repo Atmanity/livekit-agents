@@ -465,6 +465,12 @@ class FaceConnection:
     def speech_session_id(self) -> str | None:
         return next((s for s in reversed(self._speech_sessions) if s), None)
 
+    @property
+    def opened(self) -> bool:
+        """Whether a speech session is open or being opened: one asked for
+        and not stopped."""
+        return self._task is not None and not self.stopped
+
     def start(self) -> None:
         if self._task is None and not self._closed:
             self._task = asyncio.create_task(self._run(), name=f"atmee_{self._mode}_session")
@@ -494,7 +500,8 @@ class FaceConnection:
 
     def reconnect(self) -> None:
         """End this speech session and open a new one, linked anew: the
-        renderer changed key."""
+        renderer changed key, or another face came. One being opened is
+        dropped once it opens, as it was linked to what was."""
         self._restart = True
         if self._ws is not None and not self._ws.closed:
             # held until done: the loop keeps only a weak reference to a task
@@ -516,6 +523,12 @@ class FaceConnection:
                 await end_speech_sessions(self._api, ended)
                 try:
                     ws = await self._connect()
+                    if self._restart:
+                        # relinked while it was opened: it is linked to what
+                        # was; the next one is linked anew
+                        self._ws = None
+                        await ws.close()
+                        continue
                 except (AtmeeException, aiohttp.ClientError, asyncio.TimeoutError) as e:
                     if isinstance(e, AtmeeStatusError) and (
                         e.status_code < 500 or not e.retryable or e.code in _FINAL_RESERVATION
@@ -556,6 +569,8 @@ class FaceConnection:
                 self._on_stopped(error)
 
     async def _connect(self) -> aiohttp.ClientWebSocketResponse:
+        # a relink asked for from here on reaches a session linked before it
+        self._restart = False
         info = await reserve_speech_session(
             self._api,
             self._avatar_id,
