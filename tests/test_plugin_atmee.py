@@ -2784,3 +2784,45 @@ async def test_a_prewarm_that_cannot_reserve_leaves_the_first_reply_to_try(
     assert causeur.violations == []
     fake.script("POST", f"{SPEECH}/spch_t/end", 200, {})
     await voice.aclose()
+
+
+async def test_a_face_that_comes_while_the_prewarm_reserves_is_linked(
+    fake: FakeAtmee, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # the agent session started first: its prewarm reserves, unlinked, as the
+    # avatar comes; the session it gets is dropped for one linked to the face
+    async def ready(self: Any) -> None:
+        return None
+
+    monkeypatch.setattr(_AvatarAudioOutput, "wait_ready", ready)
+    causeur = TextCauseur(fake)
+    voice = atmee.TTS(avatar_id=AVATAR_ID, http_session=fake.session)
+    fake.script("POST", SPEECH, 201, _text_reserved("spch_a", "a"), delay=0.3)
+    fake.script("POST", SPEECH, 201, _text_reserved("spch_t", "t", link=SESSION_ID))
+    fake.script("POST", f"{SPEECH}/spch_a/end", 200, {})
+    fake.script("POST", START, 202, STARTED)
+    voice.prewarm()
+    await _until(lambda: len(fake.calls("POST", SPEECH)) == 1)
+    room, agent_session = RpcRoom(), FakeAgentSession()
+    agent_session.tts = voice  # type: ignore[attr-defined]
+    avatar = _avatar(http_session=fake.session)
+    await avatar.start(agent_session, room)  # type: ignore[arg-type]
+    assert avatar._voice is voice and len(fake.calls("POST", SPEECH)) == 1  # still reserving
+    await _until(
+        lambda: (
+            voice._text is not None
+            and voice._text._connection.connected
+            and voice._text._connection.speech_session_id == "spch_t"
+        )
+    )
+    reserved = fake.calls("POST", SPEECH)
+    assert "avatarSessionId" not in reserved[0].json
+    assert reserved[1].json["avatarSessionId"] == SESSION_ID
+    assert len(fake.calls("POST", f"{SPEECH}/spch_a/end")) == 1
+    audio, _ = await _speak(voice, "Hello there.")
+    assert audio and len(reserved) == 2
+    assert causeur.violations == []
+    fake.script("POST", END, 200, {})
+    fake.script("POST", f"{SPEECH}/spch_t/end", 200, {})
+    await avatar.aclose()
+    await voice.aclose()
