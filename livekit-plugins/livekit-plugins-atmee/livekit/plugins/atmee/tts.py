@@ -157,6 +157,19 @@ class TTS(tts.TTS):
     ) -> ChunkedStream:
         return ChunkedStream(tts=self, input_text=text, conn_options=conn_options)
 
+    def prewarm(self) -> None:
+        """Reserve the conversation's speech session and connect to it now:
+        the first reply (a greeting) is then voiced as soon as its text
+        comes, not once a session is reserved, connected and started. The
+        agent session asks as it starts; an ``AvatarSession`` of this avatar
+        asks sooner, as soon as it is this voice's face. Never raises: a
+        session that cannot open is tried again by the first reply, which
+        reports why."""
+        try:
+            self._session().ensure_started()
+        except APIError as e:
+            logger.debug("atmee text session not prewarmed", extra={"error": str(e)})
+
     def _session(self) -> _TextSession:
         text = self._text
         if text is not None and text.stopped:
@@ -198,6 +211,10 @@ class TTS(tts.TTS):
         self._face = face
         if self._text is not None:
             self._text.attached()
+        # The face's render is known now, and with it the link: the speech
+        # session opens at once, while the agent session starts, rather
+        # than on the first reply's path.
+        self.prewarm()
 
     def _detach(self, face: AvatarSession) -> None:
         if self._face is face:

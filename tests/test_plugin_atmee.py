@@ -2056,14 +2056,18 @@ async def test_an_avatar_is_the_face_of_an_atmee_voice_of_its_avatar(
     causeur = TextCauseur(fake)
     voice = atmee.TTS(avatar_id=AVATAR_ID, http_session=fake.session)
     fake.script("POST", START, 202, STARTED)
+    fake.script("POST", SPEECH, 201, _text_reserved("spch_t", "t", link=SESSION_ID))
+    fake.ws_after_start = [{"type": "causeur.avatar.prompt", "blob": _blob("talking", 1, 1)}]
     room, agent_session = RpcRoom(), FakeAgentSession()
     agent_session.tts = voice  # type: ignore[attr-defined]
     avatar = _avatar(http_session=fake.session)
     await avatar.start(agent_session, room)  # type: ignore[arg-type]
     assert avatar._voice is voice
+    # the voice's speech session opens as soon as it has a face, linked to
+    # it: the first reply does not wait for it to be reserved and started
+    assert voice._text is not None
+    await _until(lambda: voice._text is not None and voice._text._connection.connected)
 
-    fake.ws_after_start = [{"type": "causeur.avatar.prompt", "blob": _blob("talking", 1, 1)}]
-    fake.script("POST", SPEECH, 201, _text_reserved("spch_t", "t", link=SESSION_ID))
     avatar.set_emotion("warm")  # through the voice's session: no render-only one
     stream = voice.stream()
     stream.push_text("Hi <gesture:waves hello:2> there.")
@@ -2749,3 +2753,34 @@ async def test_a_renderer_replaced_while_the_model_directs_the_face(
     await session.aclose()
     await avatar.aclose()
     await model.aclose()
+
+
+async def test_prewarm_opens_the_text_session_before_the_first_reply(fake: FakeAtmee) -> None:
+    causeur = TextCauseur(fake)
+    fake.script("POST", SPEECH, 201, _text_reserved("spch_t", "t"))
+    voice = atmee.TTS(avatar_id=AVATAR_ID, http_session=fake.session)
+    voice.prewarm()  # as the agent session starts
+    voice.prewarm()  # asked again: the same session
+    await _until(lambda: voice._text is not None and voice._text._connection.connected)
+    assert len(fake.calls("POST", SPEECH)) == 1
+    audio, _ = await _speak(voice, "Hello there.")
+    assert audio and len(fake.calls("POST", SPEECH)) == 1  # the reply used it
+    assert causeur.violations == []
+    fake.script("POST", f"{SPEECH}/spch_t/end", 200, {})
+    await voice.aclose()
+
+
+async def test_a_prewarm_that_cannot_reserve_leaves_the_first_reply_to_try(
+    fake: FakeAtmee,
+) -> None:
+    causeur = TextCauseur(fake)
+    fake.script("POST", SPEECH, 403, {"code": "forbidden", "message": "no"})
+    voice = atmee.TTS(avatar_id=AVATAR_ID, http_session=fake.session)
+    voice.prewarm()  # never raises
+    await _until(lambda: voice._text is not None and voice._text.stopped)
+    fake.script("POST", SPEECH, 201, _text_reserved("spch_t", "t"))
+    audio, _ = await _speak(voice, "Hello there.")  # a new session, for the reply
+    assert audio and len(fake.calls("POST", SPEECH)) == 2
+    assert causeur.violations == []
+    fake.script("POST", f"{SPEECH}/spch_t/end", 200, {})
+    await voice.aclose()
