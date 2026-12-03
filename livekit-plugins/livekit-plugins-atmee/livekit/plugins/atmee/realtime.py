@@ -27,12 +27,15 @@ to the avatar as Causeur paces it (playback-v2), not through the agent session.
 from __future__ import annotations
 
 import asyncio
+import base64
+import time
 import weakref
 from collections.abc import Callable
 from typing import TYPE_CHECKING, Any, cast
 
 import aiohttp
 
+from livekit import rtc
 from livekit.agents import (
     DEFAULT_API_CONNECT_OPTIONS,
     NOT_GIVEN,
@@ -43,6 +46,7 @@ from livekit.agents import (
 from livekit.agents.llm._realtime import gpt_live as _gpt_live, gpt_live_types as _types
 from livekit.agents.llm.duplex import DuplexOutputTranscriptDelta
 from livekit.agents.llm.duplex_adapter import AdaptiveNoiseGate, _DuplexRealtimeSession
+from livekit.agents.utils import images
 
 from ._face import (
     AVATAR_EVENT,
@@ -82,6 +86,13 @@ _MAX_INSTRUCTIONS_CHARS = 8000
 PLAYBACK_CONTROL = "playback-v2"
 # What the client says of a speech session's playback: nothing for the next one.
 _PLAYBACK_REPLIES = frozenset({"causeur.playback.ack", "playback.cancel"})
+# The camera, as a speech session takes it: the latest frame as a JPEG of at
+# most 768 by 768 pixels and 512 KiB, which the model is shown while it is
+# younger than 5 s.
+IMAGE_INPUT = "causeur.image.v1"
+_IMAGE_APPEND = "session.input_image.append"
+_MAX_IMAGE_SIDE = 768
+_MAX_IMAGE_BYTES = 512 * 1024
 
 
 class RealtimeModel(llm.DuplexRealtimeAdapter):
@@ -116,6 +127,7 @@ class RealtimeModel(llm.DuplexRealtimeAdapter):
         max_duration_seconds: int = DEFAULT_MAX_DURATION_SECONDS,
         language: str | None = None,
         settings: dict[str, Any] | None = None,
+        vision: bool = False,
         tool_choice: NotGivenOr[llm.ToolChoice] = NOT_GIVEN,
         http_session: aiohttp.ClientSession | None = None,
         conn_options: APIConnectOptions = DEFAULT_API_CONNECT_OPTIONS,
@@ -138,6 +150,10 @@ class RealtimeModel(llm.DuplexRealtimeAdapter):
                 ``avatar_timezone``, ``user_timezone``. Leave ``delegation``
                 and ``instructions`` out: the agent's tools and instructions
                 are sent with each session, and a pinned field refuses them.
+            vision: show the model the user's camera. Turn the room's video
+                input on too (``RoomOptions(video_input=True)``). A speech
+                server that does not take images is sent none, and the
+                conversation goes on without them.
             tool_choice: how the model may call your tools (``auto`` by default).
             http_session: an aiohttp session to reuse; the job's by default.
             conn_options: connect timeout and reconnect policy.
@@ -149,6 +165,7 @@ class RealtimeModel(llm.DuplexRealtimeAdapter):
             max_duration_seconds=max_duration_seconds,
             language=language,
             settings=settings,
+            vision=vision,
             tool_choice=tool_choice,
             http_session=http_session,
             conn_options=conn_options,
@@ -238,6 +255,7 @@ class SpeechModel(_gpt_live.GPTLiveModel):
         max_duration_seconds: int = DEFAULT_MAX_DURATION_SECONDS,
         language: str | None = None,
         settings: dict[str, Any] | None = None,
+        vision: bool = False,
         tool_choice: NotGivenOr[llm.ToolChoice] = NOT_GIVEN,
         http_session: aiohttp.ClientSession | None = None,
         conn_options: APIConnectOptions = DEFAULT_API_CONNECT_OPTIONS,
@@ -272,6 +290,9 @@ class SpeechModel(_gpt_live.GPTLiveModel):
         self._max_duration_seconds = int(max_duration_seconds)
         self._language = language
         self._settings = dict(settings) if settings else None
+        # whether speech sessions are asked to take the camera: no longer once
+        # one refused it
+        self._vision = vision
         self._provider_label = "Atmee speech"
         # the AvatarSession of the same avatar whose face the speech sessions
         # direct, and whether what they direct can be played (by RealtimeModel)
@@ -340,6 +361,17 @@ class RealtimeSession(_gpt_live.GPTLiveSession):
         self.player: Player | None = None
         # the adapter's: a directed reply is over
         self._on_transcript_end: Callable[[], None] | None = None
+        # The camera. Whether this connection's start asked for image input,
+        # and whether its speech session took it; the latest frame waiting to
+        # be sent, with when it came; the task encoding it; the last sequence.
+        self._ws: aiohttp.ClientWebSocketResponse | None = None
+        self._images_asked = False
+        self._images_taken = False
+        self._warned_images = False
+        self._frame: tuple[rtc.VideoFrame, float] | None = None
+        self._encoder: asyncio.Task[None] | None = None
+        self._image_seq = 0
+        self._restart_task: asyncio.Task[None] | None = None
         super().__init__(model)
         model._sessions.add(self)
 
@@ -378,7 +410,8 @@ class RealtimeSession(_gpt_live.GPTLiveSession):
         await end_speech_sessions(self._atmee_model._atmee, ended)
         self._info = await self._reserve()
         self._speech_sessions.append(self._info.session_id)
-        return await super()._create_ws_conn()
+        self._ws = await super()._create_ws_conn()
+        return self._ws
 
     def _create_ws_url_and_headers(self) -> tuple[str, dict[str, str]]:
         assert self._info is not None
@@ -388,6 +421,11 @@ class RealtimeSession(_gpt_live.GPTLiveSession):
 
     def _handle_event(self, event: dict[str, Any]) -> None:
         etype = event.get("type", "")
+        if etype == "error" and self._images_asked and not self._session_started_fut.done():
+            message = str((event.get("error") or {}).get("message") or "")
+            if "image_input" in message:
+                self._start_without_images()
+                return
         if etype == "session.started":
             self._started(event.get("session") or {})
             super()._handle_event(event)
@@ -415,7 +453,11 @@ class RealtimeSession(_gpt_live.GPTLiveSession):
         super()._handle_event(event)
 
     def _started(self, session: dict[str, Any]) -> None:
-        """A speech session started: whether Causeur directs the face on it."""
+        """A speech session started: whether it takes the camera, and whether
+        Causeur directs the face on it."""
+        self._images_taken = self._images_asked and session.get("image_input") == IMAGE_INPUT
+        if self._images_asked and not self._images_taken:
+            self._warn_no_images()
         directing = bool(self._linked) and session.get("playback_control") == PLAYBACK_CONTROL
         extensions = session.get("extensions") or ()
         self._takes_events = directing and AVATAR_EVENT in extensions
@@ -460,6 +502,69 @@ class RealtimeSession(_gpt_live.GPTLiveSession):
             return True
         return False
 
+    # The camera: the latest frame, while the speech session takes images.
+
+    def push_video(self, frame: rtc.VideoFrame) -> None:
+        if not self._images_taken:
+            return
+        self._frame = (frame, time.monotonic())  # a newer one replaces it
+        if self._encoder is None or self._encoder.done():
+            self._encoder = asyncio.create_task(self._send_frames())
+
+    async def _send_frames(self) -> None:
+        while self._frame is not None:
+            frame, captured = self._frame
+            self._frame = None
+            options = images.EncodeOptions(
+                format="JPEG",
+                quality=80,
+                resize_options=images.ResizeOptions(
+                    width=min(frame.width, _MAX_IMAGE_SIDE),
+                    height=min(frame.height, _MAX_IMAGE_SIDE),
+                    strategy="scale_aspect_fit",
+                ),
+            )
+            try:
+                data = await asyncio.to_thread(images.encode, frame, options)
+            except Exception as e:
+                logger.debug("could not encode a camera frame", extra={"error": str(e)})
+                continue
+            if self._frame is not None or not self._images_taken:
+                continue  # a newer frame came, or the speech session went
+            if len(data) > _MAX_IMAGE_BYTES:
+                logger.debug("a camera frame is too large to send", extra={"bytes": len(data)})
+                continue
+            self._image_seq += 1
+            self.send_event(
+                {
+                    "type": _IMAGE_APPEND,
+                    "sequence": self._image_seq,
+                    "mime_type": "image/jpeg",
+                    "image": base64.b64encode(data).decode(),
+                    "age_ms": round((time.monotonic() - captured) * 1000),
+                }
+            )
+
+    def _start_without_images(self) -> None:
+        """The speech server refused image input: start again on the same
+        connection (a refused start leaves it waiting for another), and ask
+        no speech session for it any more."""
+        self._atmee_model._vision = False
+        self._warn_no_images()
+        if self._ws is None or self._ws.closed:
+            return
+        start = self._session_start_event()  # without image_input now
+        self._restart_task = asyncio.create_task(self._ws_send(self._ws, start))
+        self._restart_task.add_done_callback(lambda t: t.cancelled() or t.exception())
+
+    def _warn_no_images(self) -> None:
+        if not self._warned_images:
+            self._warned_images = True
+            logger.warning(
+                "the Atmee speech server does not take images: the avatar cannot see the "
+                "user's camera"
+            )
+
     def _cancel_delivery(self, delivery: Delivery) -> None:
         """The renderer was cut off in ``delivery`` by something other than
         Causeur: ask Causeur to cut it too, so that its clear can be answered."""
@@ -490,8 +595,11 @@ class RealtimeSession(_gpt_live.GPTLiveSession):
         try:
             await super()._run_ws(ws_conn)
         finally:
-            # the speech session is over: what it was playing stops, and
-            # nothing the renderer says of it any more is passed on
+            # the speech session is over: what it was playing stops, nothing
+            # the renderer says of it any more is passed on, and no camera
+            # frame goes out until the next one takes images
+            self._images_taken = False
+            self._frame = None
             if self.player is not None:
                 self.player.stop_all()
             self.deliveries.reset()
@@ -505,7 +613,7 @@ class RealtimeSession(_gpt_live.GPTLiveSession):
         for event in queued:
             if isinstance(event, _types.SessionCloseEvent):
                 continue
-            if isinstance(event, dict) and event.get("type") in _PLAYBACK_REPLIES:
+            if isinstance(event, dict) and event.get("type") in _PLAYBACK_REPLIES | {_IMAGE_APPEND}:
                 continue
             self._msg_ch.send_nowait(event)
 
@@ -533,6 +641,9 @@ class RealtimeSession(_gpt_live.GPTLiveSession):
         if session.audio is not None:
             session.audio.output = None
         session.triggers = None
+        self._images_asked = self._atmee_model._vision
+        if self._images_asked:
+            setattr(session, "image_input", IMAGE_INPUT)  # noqa: B010
         if self._linked:
             # Causeur plays the replies on the avatar (a field of its own)
             setattr(session, "playback_control", PLAYBACK_CONTROL)  # noqa: B010
@@ -551,6 +662,9 @@ class RealtimeSession(_gpt_live.GPTLiveSession):
         # the adapter closes the session this way, the session's aclose() too
         closed = await super()._release_and_close()
         self._atmee_model._sessions.discard(self)
+        self._images_taken, self._frame = False, None
+        if self._encoder is not None:
+            self._encoder.cancel()
         if self.directing:
             self.directing = False
             face = self._atmee_model._face

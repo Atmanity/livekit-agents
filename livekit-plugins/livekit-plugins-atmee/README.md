@@ -1,7 +1,7 @@
 # Atmee plugin for LiveKit Agents
 
 Give a LiveKit voice agent a face with an [Atmee](https://www.atmee.ai/) avatar. The avatar joins
-the room as its own participant and speaks with lips in sync. There are two ways to drive it:
+the room as its own participant and speaks with lips in sync. There are three ways to drive it:
 
 - **Your agent's speech** (`atmee.AvatarSession`): your agent keeps its own speech recognition,
   model and voice, and the avatar lip-syncs the agent's audio.
@@ -12,7 +12,7 @@ the room as its own participant and speaks with lips in sync. There are two ways
 - **The avatar's voice as your agent's TTS** (`atmee.TTS`): your agent's LLM writes the reply,
   emotion and gesture tags included, and the avatar voices it. See [Text mode](#text-mode).
 
-Either way, users can talk or type: typed messages are answered out loud too.
+In every mode, users can talk or type: typed messages are answered out loud too.
 
 Any Atmee avatar works by its id, v1 (a talking head generated from a single portrait) or v2
 (moves as a whole). Create avatars in the [Atmee studio](https://www.atmee.ai/docs/studio/create-an-avatar),
@@ -180,6 +180,12 @@ with none may be refused with `avatar_has_no_voice`). It greets the user by itse
 `settings={"welcome": False}`. `settings` pins `persona`, `facts`, `scenario`, `agenda`,
 `directive`, `avatar_name`, `user_name`, `self_introduction`, `welcome`, `checkin_after_s` and the
 time zones for every session, over the avatar's own. `language` sets the conversation's language.
+
+With `vision=True` and the room's video input on
+(`session.start(..., room_options=room_io.RoomOptions(video_input=True))`), the avatar sees the
+user's camera: the latest frame goes to the speech session, which shows it to the model for 5
+seconds. A speech server that does not take images starts without them, with a warning, and the
+conversation goes on.
 
 Each connection is a speech session, billed by the minute while connected. A session lasts
 `max_duration_seconds` (60 to 3600, default 3600; the key's or the plan's limit may grant less).

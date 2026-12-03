@@ -56,7 +56,9 @@ Then join the room from any LiveKit client, for example the
 - **Atmee's speech-to-speech (`speech_to_speech.py`).** The avatar speaks with its own voice
   (a v2 avatar's, or the one given it in the studio). Its persona comes from the Atmee studio;
   the agent's instructions add to it, and `settings` pins fields over it. Atmee directs the
-  face as the avatar speaks; the agent's own audio output stays silent meanwhile.
+  face as the avatar speaks; the agent's own audio output stays silent meanwhile. With
+  `vision=True` and the room's video input on, the avatar sees the user's camera, where the
+  Atmee speech server takes images.
 
 The avatar session is billed by the minute while the avatar is in the room, the
 speech-to-speech model by the minute while connected, and text mode by the time the avatar's

@@ -4,6 +4,7 @@ scripted Atmee API, and the ``AvatarSession`` lifecycle in a faked LiveKit room.
 from __future__ import annotations
 
 import asyncio
+import base64
 import contextlib
 import io
 import json
@@ -1339,8 +1340,79 @@ async def test_the_start_sets_only_what_a_speech_session_takes(fake: FakeAtmee) 
     responses = config["delegation"]["responses"]
     assert set(responses) <= {"instructions", "tools", "tool_choice"}
     assert [t["name"] for t in responses["tools"]] == ["get_weather"]
+    assert "image_input" not in config  # no camera unless asked for
     await session.aclose()
     await model.aclose()
+
+
+def _camera_frame(width: int = 1280, height: int = 720) -> rtc.VideoFrame:
+    return rtc.VideoFrame(width, height, rtc.VideoBufferType.RGBA, bytes(width * height * 4))
+
+
+@pytest.mark.parametrize("server", ["takes", "refuses", "does_not_echo"])
+async def test_the_camera_goes_to_a_speech_session_that_takes_images(
+    fake: FakeAtmee, server: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    # With vision, the start asks for Causeur's image input. A session that
+    # echoes it is sent the latest camera frame as a JPEG it takes; a server
+    # that refuses the field is started again on the same connection without
+    # it (no second billed session), and one that does not echo it gets no
+    # frames. Either way the conversation goes on, with a warning.
+    from PIL import Image
+
+    async def speech_server(ws: web.WebSocketResponse, event: dict[str, Any]) -> None:
+        if event.get("type") == "session.close":
+            await ws.send_json({"type": "session.closed", "reason": "ended_by_caller"})
+            return
+        if event.get("type") != "session.start":
+            return
+        asked = event["session"].get("image_input")
+        if asked and server == "refuses":
+            message = "Unsupported session fields: ['image_input']; supported: model, ..."
+            await ws.send_json(
+                {"type": "error", "error": {"code": "invalid_request", "message": message}}
+            )
+            return
+        echo = {"image_input": asked} if asked and server == "takes" else {}
+        await ws.send_json({"type": "session.started", "session": {"id": "live_x", **echo}})
+
+    fake.on_ws = speech_server
+    fake.script("POST", SPEECH, 201, _reserved(SESSION_ID, "tk"))
+    fake.script("POST", f"{SPEECH}/{SESSION_ID}/end", 200, {})
+    model = atmee.realtime.RealtimeModel(
+        avatar_id=AVATAR_ID, http_session=fake.session, vision=True
+    )
+    session = model.session()
+    session.push_video(_camera_frame())  # before any speech session: dropped
+    await session._update_session(instructions="Be brief.")
+    duplex = session._duplex  # type: ignore[attr-defined]
+    await _until(lambda: duplex._session_started_fut.done())
+    session.push_video(_camera_frame())
+    images = lambda: [e for e in fake.ws_received if e["type"] == "session.input_image.append"]  # noqa: E731
+    try:
+        if server == "takes":
+            await _until(images)
+            (image,) = images()
+            assert image["sequence"] == 1 and image["mime_type"] == "image/jpeg"
+            assert image["age_ms"] >= 0
+            starts = [e for e in fake.ws_received if e["type"] == "session.start"]
+            jpeg = base64.b64decode(image["image"])
+            assert len(jpeg) <= 512 * 1024
+            assert Image.open(io.BytesIO(jpeg)).size == (768, 432)  # fits 768 by 768
+            assert [s["session"]["image_input"] for s in starts] == ["causeur.image.v1"]
+        else:
+            await asyncio.sleep(0.05)
+            assert not images()
+            assert "does not take images" in caplog.text
+        starts = [e for e in fake.ws_received if e["type"] == "session.start"]
+        if server == "refuses":
+            # one connection, one speech session: the second start has no camera
+            assert ["image_input" in s["session"] for s in starts] == [True, False]
+            assert len(fake.calls("POST", SPEECH)) == 1 and len(fake.sockets) == 1
+            assert model.duplex_model._vision is False  # never asked for again
+    finally:
+        await session.aclose()
+        await model.aclose()
 
 
 @pytest.mark.parametrize(

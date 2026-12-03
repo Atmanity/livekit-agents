@@ -5,7 +5,7 @@ listens and answers in real time with the persona and voice it was given in the
 Atmee studio, and decides by itself when the user's turn is over. Your agent adds
 instructions and tools; the tools run in your agent. An ``AvatarSession`` with
 the same avatar gives it a face, whose expressions Atmee directs as it speaks. The
-user can talk or type.
+user can talk or type, and the avatar sees the user's camera.
 
     ATMEE_API_KEY=sk_atmee_... ATMEE_AVATAR_ID=... uv run speech_to_speech.py dev
 """
@@ -15,7 +15,15 @@ import os
 
 from dotenv import load_dotenv
 
-from livekit.agents import Agent, AgentServer, AgentSession, JobContext, RunContext, cli
+from livekit.agents import (
+    Agent,
+    AgentServer,
+    AgentSession,
+    JobContext,
+    RunContext,
+    cli,
+    room_io,
+)
 from livekit.agents.llm import function_tool
 from livekit.plugins import atmee
 
@@ -49,11 +57,13 @@ server = AgentServer()
 async def entrypoint(ctx: JobContext) -> None:
     avatar_id = os.environ["ATMEE_AVATAR_ID"]
 
-    session = AgentSession(
+    session: AgentSession = AgentSession(
         llm=atmee.realtime.RealtimeModel(
             avatar_id=avatar_id,
             # pinned for every speech session, over the avatar's own settings
             settings={"user_name": "there"},
+            # the avatar sees the user's camera (with the room's video input below)
+            vision=True,
         ),
     )
 
@@ -67,7 +77,11 @@ async def entrypoint(ctx: JobContext) -> None:
 
     await avatar.start(session, room=ctx.room)
     # the avatar greets the user by itself once the session starts
-    await session.start(agent=Concierge(), room=ctx.room)
+    await session.start(
+        agent=Concierge(),
+        room=ctx.room,
+        room_options=room_io.RoomOptions(video_input=True),
+    )
 
 
 if __name__ == "__main__":
