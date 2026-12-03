@@ -84,7 +84,8 @@ class Assistant(Agent):
 server = AgentServer()
 
 
-@server.rtc_session()
+# named, so it joins only the rooms it is dispatched to
+@server.rtc_session(agent_name="atmee-avatar")
 async def entrypoint(ctx: JobContext) -> None:
     session = AgentSession(
         stt=inference.STT("deepgram/nova-3", language="en"),

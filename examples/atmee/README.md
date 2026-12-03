@@ -45,8 +45,14 @@ plan that includes it.
 uv run avatar_agent.py dev        # or text_mode.py, or speech_to_speech.py
 ```
 
-Then join the room from any LiveKit client, for example the
-[Agents Playground](https://agents-playground.livekit.io/).
+Each example registers under a name (`atmee-avatar`, `atmee-text-mode`,
+`atmee-speech-to-speech`) and joins only the rooms it is dispatched to, not every room of
+your project. Dispatch it with your client's token (a room configuration naming the agent),
+or to a room with the LiveKit CLI, then join that room from any LiveKit client:
+
+```bash
+lk dispatch create --room my-room --agent-name atmee-avatar
+```
 
 - **Your own voice stack (`avatar_agent.py`).** For a v2 avatar, lip sync is best in the
   voice the avatar was built with: set `TTS_VOICE` to a clone of it.

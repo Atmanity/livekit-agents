@@ -44,7 +44,8 @@ TAGS = (
 server = AgentServer()
 
 
-@server.rtc_session()
+# named, so it joins only the rooms it is dispatched to
+@server.rtc_session(agent_name="atmee-text-mode")
 async def entrypoint(ctx: JobContext) -> None:
     avatar_id = os.environ["ATMEE_AVATAR_ID"]
 
