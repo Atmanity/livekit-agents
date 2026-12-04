@@ -235,10 +235,11 @@ The 33 emotions (`atmee.EMOTIONS`): `neutral`, `calm`, `thoughtful`, `curious`, 
 A gesture is a few free words, at most 200 characters, lasting more than 0 and at most 20
 seconds (3 by default). In text mode Atmee takes one gesture tag a reply (a later one is
 dropped), places it on the words that follow it, and takes every tag out of what is said;
-render-only has no tags. Atmee shows a prompt about 2 seconds after it is asked for: a gesture
-from a method trails the call by that much, while a tag's is timed to its words. The agent's
-events and the ones Atmee picks itself are taken in the order they come; neither overrides the
-other.
+render-only has no tags (the `avatar_agent.py` example takes them out of its model's
+replies itself and calls the methods). Atmee shows a prompt about 2 seconds after it is asked
+for: a gesture from a method trails the call by that much, while a tag's is timed to its words.
+The agent's events and the ones Atmee picks itself are taken in the order they come; neither
+overrides the other.
 
 ## Create an avatar
 

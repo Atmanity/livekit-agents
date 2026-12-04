@@ -6,7 +6,7 @@ type: typed messages are answered out loud too.
 
 | Example | What drives the avatar |
 | --- | --- |
-| [`avatar_agent.py`](./avatar_agent.py) | Your agent's speech: your own STT, LLM and TTS; the avatar lip-syncs your TTS, and tools set its emotions and gestures. |
+| [`avatar_agent.py`](./avatar_agent.py) | Your agent's speech: your own STT, LLM and TTS; the avatar lip-syncs your TTS, and the model's emotion and gesture tags, taken out by the agent, drive the face. |
 | [`text_mode.py`](./text_mode.py) | Your agent's words in the avatar's voice (`atmee.TTS`): your own STT and LLM, whose emotion and gesture tags drive the face. |
 | [`speech_to_speech.py`](./speech_to_speech.py) | Atmee's speech-to-speech model: the avatar's own persona, voice, turn-taking and expressions, with your agent's tools. |
 | [`create_avatar.py`](./create_avatar.py) | Creates a v1 or v2 avatar from a portrait and a voice sample. |
@@ -55,7 +55,9 @@ lk dispatch create --room my-room --agent-name atmee-avatar
 ```
 
 - **Your own voice stack (`avatar_agent.py`).** For a v2 avatar, lip sync is best in the
-  voice the avatar was built with: set `TTS_VOICE` to a clone of it.
+  voice the avatar was built with: set `TTS_VOICE` to a clone of it. The model writes the same
+  tags as in text mode; the agent takes them out of what is said and shown, and calls
+  `set_emotion()` and `gesture()` with them, which costs no second model call as a tool would.
 - **Text mode (`text_mode.py`).** The avatar needs a voice (a v2 avatar's, or one given it
   in the studio). The model is taught the tags in its instructions (`TAGS`); Atmee takes
   them out of what is said, and the captions come from the words the avatar voiced.
@@ -68,5 +70,24 @@ lk dispatch create --room my-room --agent-name atmee-avatar
 
 The avatar session is billed by the minute while the avatar is in the room, the
 speech-to-speech model by the minute while connected, and text mode by the time the avatar's
-voice spends speaking. The emotions and gestures of `avatar_agent.py` cost nothing more. All
+voice spends speaking. The emotions and gestures of `avatar_agent.py` cost no more credits. All
 end when the agent leaves.
+
+## Latency
+
+`avatar_agent.py` and `text_mode.py` are set up for the shortest wait between the user's
+last word and the avatar's first:
+
+- **A fast model.** `google/gemma-4-31b-it`, LiveKit Inference's most optimized model, reaches
+  its first token in about 0.3 s (`gpt-4.1-mini`: about 0.9 s), and writes the tags.
+- **An earlier end of turn.** `endpointing={"min_delay": 0.2}` lowers the turn detector's floor
+  from 0.3 s: the agent answers sooner, and cuts in more often on a user who pauses.
+- **Preemptive generation.** The reply is written while the end of the user's turn is still
+  being confirmed. In `avatar_agent.py` its audio is made then too (`preemptive_tts`), and
+  `cartesia/sonic-3.5` starts its audio a little sooner than Sonic 3. Text mode voices a reply
+  only once it is confirmed: Atmee would otherwise voice, bill and show the tags of a reply the
+  agent drops.
+
+The agent's log shows each turn's latencies (end of turn, the model's first token, the voice's
+first audio). The avatar adds its own rendering time on top, and it is shortest when the
+agent runs near the LiveKit and Atmee regions it uses.

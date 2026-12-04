@@ -20,11 +20,13 @@ from livekit.agents import (
     Agent,
     AgentServer,
     AgentSession,
+    ConversationItemAddedEvent,
     JobContext,
     TurnHandlingOptions,
     cli,
     inference,
 )
+from livekit.agents.llm import ChatMessage
 from livekit.plugins import atmee
 
 logger = logging.getLogger("atmee-text-mode")
@@ -49,16 +51,40 @@ server = AgentServer()
 async def entrypoint(ctx: JobContext) -> None:
     avatar_id = os.environ["ATMEE_AVATAR_ID"]
 
-    session = AgentSession(
+    session: AgentSession = AgentSession(
         stt=inference.STT("deepgram/nova-3", language="en"),
-        llm=inference.LLM("openai/gpt-4.1-mini"),
+        # LiveKit Inference's most optimized model: about 0.3 s to its first token,
+        # and it writes the tags.
+        llm=inference.LLM("google/gemma-4-31b-it"),
         tts=atmee.TTS(avatar_id=avatar_id),
         # captions and the chat history come from the words the avatar said,
         # without the tags
         use_tts_aligned_transcript=True,
-        # the avatar cannot pause mid-word: an interruption stops it instead
-        turn_handling=TurnHandlingOptions(interruption={"resume_false_interruption": False}),
+        turn_handling=TurnHandlingOptions(
+            # The turn detector's floor after the user stops (0.3 s by default):
+            # lower answers sooner, and cuts in more often on a user who pauses.
+            endpointing={"min_delay": 0.2},
+            # The reply is written while the turn is still being confirmed, but only
+            # voiced once it is: Atmee would voice (and bill) a reply the agent then
+            # drops, and show its tags on the face.
+            preemptive_generation={"enabled": True, "preemptive_tts": False},
+            # the avatar cannot pause mid-word: an interruption stops it instead
+            interruption={"resume_false_interruption": False},
+        ),
     )
+
+    # each turn's latencies in the log: the user's end of turn, then the model's
+    # first token and the voice's first audio
+    @session.on("conversation_item_added")
+    def _on_item_added(ev: ConversationItemAddedEvent) -> None:
+        if isinstance(ev.item, ChatMessage) and ev.item.metrics:
+            latencies = {
+                k: round(v, 3)
+                for k, v in ev.item.metrics.items()
+                if k.endswith(("_delay", "_ttft", "_ttfb", "_latency")) and isinstance(v, float)
+            }
+            if latencies:
+                logger.info(f"{ev.item.role} turn latencies", extra=latencies)
 
     # finds the Atmee TTS of the same avatar and becomes its face
     avatar = atmee.AvatarSession(avatar_id=avatar_id)
