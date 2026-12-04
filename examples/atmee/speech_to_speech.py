@@ -77,11 +77,25 @@ async def entrypoint(ctx: JobContext) -> None:
         session.shutdown()
 
     await avatar.start(session, room=ctx.room)
-    # the avatar greets the user by itself once the session starts
+    # the avatar greets the user by itself once it is in the room
     await session.start(
         agent=Concierge(),
         room=ctx.room,
-        room_options=room_io.RoomOptions(video_input=True),
+        room_options=room_io.RoomOptions(video_input=True, audio_input=_microphone()),
+    )
+
+
+def _microphone() -> room_io.AudioInputOptions:
+    """The user's microphone, cleaned of background noise before the avatar hears it,
+    so that noise does not cut the avatar off: with livekit-plugins-ai-coustics if it
+    is installed (it runs on LiveKit Cloud's credentials), as it comes otherwise."""
+    try:
+        from livekit.plugins import ai_coustics
+    except ImportError:
+        return room_io.AudioInputOptions()
+    # the gain control stays on: RoomIO turns it off when given a filter
+    return room_io.AudioInputOptions(
+        noise_cancellation=ai_coustics.audio_enhancement(), auto_gain_control=True
     )
 
 

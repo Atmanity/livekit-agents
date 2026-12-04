@@ -181,6 +181,26 @@ with none may be refused with `avatar_has_no_voice`). It greets the user by itse
 `directive`, `avatar_name`, `user_name`, `self_introduction`, `welcome`, `checkin_after_s` and the
 time zones for every session, over the avatar's own. `language` sets the conversation's language.
 
+With a face, the speech session connects once the avatar is in the room, so that its greeting is
+seen and heard. The user's words come as whole messages, replaced as they grow and over when
+the avatar's turn-taking says. If the avatar's renderer is lost, or does not start a reply within
+5 seconds of when it could, it is replaced; what it had not played yet is said again by the new
+one.
+
+While the call runs, your app can steer it through the model:
+
+```python
+model = atmee.realtime.RealtimeModel(avatar_id=avatar_id)  # the agent session's llm
+...
+model.set_directive("They chose a club: help them sign up.")  # replaces the last; "" clears it
+model.set_emotion("happy")  # its replies' feeling, and its face if it has one
+model.add_note("They just opened the clubs page.")  # known, not said
+model.mute()  # it hears silence until model.mute(False)
+```
+
+`session.generate_reply(instructions=...)` asks the avatar to say something in its own words;
+if someone has the floor, it is asked again once they are done, for up to 20 seconds.
+
 With `vision=True` and the room's video input on
 (`session.start(..., room_options=room_io.RoomOptions(video_input=True))`), the avatar sees the
 user's camera: the latest frame goes to the speech session, which shows it to the model for 5

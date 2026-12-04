@@ -66,7 +66,9 @@ lk dispatch create --room my-room --agent-name atmee-avatar
   the agent's instructions add to it, and `settings` pins fields over it. Atmee directs the
   face as the avatar speaks; the agent's own audio output stays silent meanwhile. With
   `vision=True` and the room's video input on, the avatar sees the user's camera, where the
-  Atmee speech server takes images.
+  Atmee speech server takes images. With `livekit-plugins-ai-coustics` installed
+  (`uv pip install livekit-plugins-ai-coustics`), the user's microphone is cleaned of
+  background noise first, so that noise does not cut the avatar off.
 
 The avatar session is billed by the minute while the avatar is in the room, the
 speech-to-speech model by the minute while connected, and text mode by the time the avatar's
