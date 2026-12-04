@@ -237,8 +237,10 @@ class RealtimeModel(llm.DuplexRealtimeAdapter):
     def set_emotion(self, emotion: str) -> None:
         """Change how the avatar feels now, one of :data:`EMOTIONS`: its next
         replies and, with an :class:`~livekit.plugins.atmee.AvatarSession`, its
-        face. A later cue of the model's may change it again."""
+        face. A later cue of the model's may change it again. Kept for later
+        speech sessions too."""
         event = emotion_event(emotion)  # checks it
+        self._speech._emotion = emotion
         for session in list(self._speech._sessions):
             session._set_emotion(event)
 
@@ -353,6 +355,7 @@ class SpeechModel(_gpt_live.GPTLiveModel):
         self._sessions: weakref.WeakSet[RealtimeSession] = weakref.WeakSet()
         # set by RealtimeModel, for every speech session
         self._directive: str | None = None
+        self._emotion: str | None = None
 
     def _link(self) -> str | None:
         """The avatar session a new speech session is linked to."""
@@ -563,11 +566,19 @@ class RealtimeSession(_gpt_live.GPTLiveSession):
         self.directing = directing
         if directing and self.player is None:
             self.player = Player(self.deliveries, None)
+        emotion = self._emotion
+        if emotion is None and self._atmee_model._emotion is not None:
+            emotion = emotion_event(self._atmee_model._emotion)
         if self._takes_events:
             # the emotion first: a gesture is written with it
-            for pending in (self._emotion, self._pending_gesture):
+            for pending in (emotion, self._pending_gesture):
                 if pending is not None:
                     self.send_event(pending)
+        elif emotion is not None and self._control(_EMOTION_SET):
+            # no face to write: the replies' feeling, restored on each session
+            self.send_event({"type": _EMOTION_SET, "emotion": emotion["emotion"]})
+        if emotion is not None:
+            self._emotion = emotion
         self._pending_gesture = None
         directive = self._atmee_model._directive
         if directive is not None and self._control(_DIRECTIVE_SET):

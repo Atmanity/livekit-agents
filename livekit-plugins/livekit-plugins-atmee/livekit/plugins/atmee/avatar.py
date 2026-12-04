@@ -131,6 +131,11 @@ class _AvatarAudioOutput(DataStreamAudioOutput):
     _capturing = False
     # when the avatar said the open segment started playing
     _segment_started_at: float | None = None
+    # the segment the renderer is playing: its start time and how much was
+    # pushed for it (frozen once a newer capture replaces `_pushed_duration`)
+    _playing_started_at: float | None = None
+    _playing_pushed = 0.0
+    _last_flushed_duration = 0.0
     _lost = False
     # of the open segment after the loss: where the avatar was cut off in it
     # (None for a segment begun after the loss), the audio given to it since,
@@ -148,6 +153,10 @@ class _AvatarAudioOutput(DataStreamAudioOutput):
             return
         if not self._capturing:
             self._capturing = True
+            if self._playing_started_at is not None:
+                # freeze the playing segment's duration before the new stream
+                # resets `_pushed_duration`
+                self._playing_pushed = self._pushed_duration
             self._segment_started_at = None
         for resampled in self._to_sample_rate(frame):
             await super().capture_frame(resampled)
@@ -192,15 +201,22 @@ class _AvatarAudioOutput(DataStreamAudioOutput):
         writer = self._stream_writer
         if not tail or writer is None:
             super().flush()
+            self._note_flushed()
             return
         # the last milliseconds the resampler held end the segment, written
         # before the stream closes
         self._stream_writer = None
         AudioOutput.flush(self)
         self._pushed_duration += sum(f.duration for f in tail)
+        self._note_flushed()
         task = asyncio.create_task(self._close_after(writer, tail))
         self._tasks.add(task)
         task.add_done_callback(self._tasks.discard)
+
+    def _note_flushed(self) -> None:
+        self._last_flushed_duration = self._pushed_duration
+        if self._segment_started_at is not None:
+            self._playing_pushed = self._pushed_duration
 
     async def _close_after(
         self, writer: rtc.ByteStreamWriter, frames: list[rtc.AudioFrame]
@@ -220,15 +236,42 @@ class _AvatarAudioOutput(DataStreamAudioOutput):
         super().clear_buffer()
 
     def on_playback_started(self, *, created_at: float) -> None:
-        self._segment_started_at = created_at
+        self._playing_started_at = created_at
+        if self._capturing and self._pending_playback_count > 1:
+            # the start is for an earlier flushed segment; the open one's
+            # `_pushed_duration` is not its
+            self._playing_pushed = self._last_flushed_duration
+            self._segment_started_at = None
+        else:
+            self._segment_started_at = created_at
+            self._playing_pushed = self._pushed_duration
         super().on_playback_started(created_at=created_at)
 
+    def on_playback_finished(
+        self,
+        *,
+        playback_position: float,
+        interrupted: bool,
+        synchronized_transcript: str | None = None,
+    ) -> None:
+        self._playing_started_at = None
+        self._segment_started_at = None
+        super().on_playback_finished(
+            playback_position=playback_position,
+            interrupted=interrupted,
+            synchronized_transcript=synchronized_transcript,
+        )
+
     def _played_estimate(self) -> float:
-        """How much of the latest segment the avatar played: none before it
-        said it started, then at most what it was given."""
-        if self._segment_started_at is None:
+        """How much of the segment the avatar is playing: none before it said
+        it started, then at most what that segment was given (kept when a
+        newer capture has already replaced `_pushed_duration`)."""
+        if self._playing_started_at is None:
             return 0.0
-        return max(0.0, min(self._pushed_duration, time.time() - self._segment_started_at))
+        cap = (
+            self._pushed_duration if self._segment_started_at is not None else self._playing_pushed
+        )
+        return max(0.0, min(cap, time.time() - self._playing_started_at))
 
     def avatar_lost(self) -> None:
         """The avatar is gone: finish what it was given, and play nothing more."""
@@ -242,7 +285,10 @@ class _AvatarAudioOutput(DataStreamAudioOutput):
         # finished once it is flushed (_flush_lost)
         flushed = self._pending_playback_count - (1 if self._capturing else 0)
         if self._capturing:
-            self._lost_position, self._lost_pushed, self._lost_cleared = position, 0.0, False
+            # the open segment only inherits the playing estimate when it is
+            # the one that had started; a newer capture that never played is 0
+            cut = position if self._segment_started_at is not None else 0.0
+            self._lost_position, self._lost_pushed, self._lost_cleared = cut, 0.0, False
         for _ in range(max(flushed, 0)):
             self.on_playback_finished(playback_position=position, interrupted=True)
 
@@ -288,9 +334,10 @@ class _AvatarAudioOutput(DataStreamAudioOutput):
     def _handle_playback_started(self, data: rtc.RpcInvocationData) -> str:
         if self._lost:
             return "ok"  # a late receipt from the avatar that left
-        if data.caller_identity == self._destination_identity:
-            # it answers for a segment that came after: no earlier receipt is owed
-            self._stale_receipts = 0
+        if self._stale_receipts and data.caller_identity == self._destination_identity:
+            # late start for a segment the clear already settled: keep the
+            # guard so its finish is not taken for the next segment
+            return "ok"
         return super()._handle_playback_started(data)
 
     def _handle_playback_finished(self, data: rtc.RpcInvocationData) -> str:

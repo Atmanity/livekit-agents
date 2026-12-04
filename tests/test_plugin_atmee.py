@@ -1048,14 +1048,43 @@ async def test_a_clear_the_renderer_does_not_answer_ends_where_it_must_have_been
     # just started: far short of the 2 s it was sent, which runs ahead of playback
     assert finished[0].interrupted and finished[0].playback_position < 1.0
 
-    # the renderer's late receipt is the cleared reply's, not the next one's
+    # the renderer's late start+finish are the cleared reply's, not the next one's
     await out.capture_frame(_frame())
     out.flush()
+    assert out._stale_receipts == 1 and out._pending_playback_count == 1
+    assert out._handle_playback_started(_receipt()) == "ok"  # late start keeps the guard
+    assert out._stale_receipts == 1 and out._segment_started_at is None
     assert out._handle_playback_finished(_receipt(playback_position=0.5, interrupted=True)) == "ok"
     assert len(finished) == 1 and out._pending_playback_count == 1
     out._handle_playback_started(_receipt())
     out._handle_playback_finished(_receipt(playback_position=0.1, interrupted=False))
     assert len(finished) == 2 and not finished[1].interrupted
+
+
+async def test_a_clear_while_the_next_segment_is_capturing_keeps_the_playing_estimate(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    out = _output(monkeypatch)
+
+    async def perform_rpc(**_: Any) -> str:
+        return "ok"
+
+    out._room = SimpleNamespace(local_participant=SimpleNamespace(perform_rpc=perform_rpc))  # type: ignore[assignment]
+    out._started = True
+    out._clear_buffer_timeout = 0.02
+    finished: list[Any] = []
+    out.on("playback_finished", finished.append)
+    await out.capture_frame(_frame(seconds=2.0))
+    out._handle_playback_started(_receipt())
+    out.flush()
+    # the next sentence has begun capturing; its stream reset must not wipe the
+    # playing segment's estimate to 0
+    await out.capture_frame(_frame(seconds=0.5))
+    out.clear_buffer()
+    await _until(lambda: finished)
+    assert all(ev.interrupted for ev in finished)
+    assert finished[0].playback_position > 0.0
+    assert finished[0].playback_position < 1.0
 
 
 @pytest.fixture
@@ -2981,6 +3010,16 @@ async def test_the_app_directs_the_conversation_live(
     sent = {e["type"]: e for e in fake.ws_received}
     assert sent["causeur.directive.set"]["directive"] == "Suggest a club."
     assert sent["causeur.emotion.set"]["emotion"] == "happy"
+
+    # a later speech session is told the emotion again (causeur.emotion.set)
+    causeur.extensions = ["causeur.directive.set", "causeur.emotion.set"]
+    fake.script("POST", SPEECH, 201, {**_reserved("spch_e", "t2"), "avatarSessionId": SESSION_ID})
+    fake.script("POST", f"{SPEECH}/spch_s/end", 200, {})
+    await causeur.ws.close()
+    await _until(lambda: len(causeur.starts) == 2)
+    emotions = [e for e in fake.ws_by_socket[1] if e.get("type") == "causeur.emotion.set"]
+    assert emotions and emotions[0]["emotion"] == "happy"
+    fake.script("POST", f"{SPEECH}/spch_e/end", 200, {})
     await _close_speech(model, session, avatar, fake)
 
 
