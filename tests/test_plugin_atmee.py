@@ -1005,6 +1005,59 @@ async def test_a_lost_avatar_is_never_waited_on(monkeypatch: pytest.MonkeyPatch)
     assert out._pending_playback_count == 0 and len(finished) == 4
 
 
+async def test_a_reply_ends_with_what_the_resampler_still_holds(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    out = _output(monkeypatch)
+    written: list[int] = []
+    closed: list[int] = []
+
+    class Writer:
+        async def write(self, data: bytes) -> None:
+            written.append(len(data))
+
+        async def aclose(self) -> None:
+            closed.append(len(written))
+
+    await out.capture_frame(_frame(24000))  # resampled to 16 kHz, a few ms held back
+    out._stream_writer = Writer()  # type: ignore[assignment]
+    out.flush()
+    await _until(lambda: closed)
+    # they end the reply, written before its stream closes
+    assert closed == [1] and written[0] > 0 and out._resampler is None
+
+
+async def test_a_clear_the_renderer_does_not_answer_ends_where_it_must_have_been(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    out = _output(monkeypatch)
+
+    async def perform_rpc(**_: Any) -> str:
+        return "ok"  # taken, never answered with a receipt
+
+    out._room = SimpleNamespace(local_participant=SimpleNamespace(perform_rpc=perform_rpc))  # type: ignore[assignment]
+    out._started = True
+    out._clear_buffer_timeout = 0.02
+    finished: list[Any] = []
+    out.on("playback_finished", finished.append)
+    await out.capture_frame(_frame(seconds=2.0))
+    out._handle_playback_started(_receipt())
+    out.flush()
+    out.clear_buffer()
+    await _until(lambda: finished)
+    # just started: far short of the 2 s it was sent, which runs ahead of playback
+    assert finished[0].interrupted and finished[0].playback_position < 1.0
+
+    # the renderer's late receipt is the cleared reply's, not the next one's
+    await out.capture_frame(_frame())
+    out.flush()
+    assert out._handle_playback_finished(_receipt(playback_position=0.5, interrupted=True)) == "ok"
+    assert len(finished) == 1 and out._pending_playback_count == 1
+    out._handle_playback_started(_receipt())
+    out._handle_playback_finished(_receipt(playback_position=0.1, interrupted=False))
+    assert len(finished) == 2 and not finished[1].interrupted
+
+
 @pytest.fixture
 def no_replacement(monkeypatch: pytest.MonkeyPatch) -> None:
     """A lost renderer gets no replacement: as when its replacements ran out."""
@@ -2294,6 +2347,62 @@ def test_a_clear_crossing_a_natural_finish_is_answered_as_interrupted() -> None:
     assert len(_finished(acks)) == 2
 
 
+def test_a_lost_renderers_reply_is_sent_again_to_its_replacement() -> None:
+    deliveries, acks, _ = _deliveries()
+    deliveries.set_receipts(True)
+    _delivered(deliveries)
+    deliveries.segment_started()
+    deliveries.end({"delivery_id": 1})
+    deliveries.renderer_lost()
+    assert _finished(acks) == []  # not taken as heard
+    deliveries.set_receipts(True)  # a replacement is in: Causeur sends the rest to it
+    assert _finished(acks) == [(0, True, "renderer_lost")]
+
+    # a clear while no renderer is there is answered at once
+    deliveries, acks, _ = _deliveries()
+    deliveries.set_receipts(True)
+    _delivered(deliveries)
+    deliveries.renderer_lost()
+    deliveries.clear({"delivery_id": 1})
+    assert _finished(acks) == [(0, True, "renderer_reported")]
+
+    # with no replacement to come, what waited counts as handed on
+    deliveries, acks, _ = _deliveries()
+    deliveries.set_receipts(True)
+    _delivered(deliveries)
+    deliveries.end({"delivery_id": 1})
+    deliveries.renderer_lost()
+    deliveries.set_receipts(False)
+    assert _finished(acks) == [(2400, False, "renderer_reported")]
+
+
+async def test_a_renderer_that_does_not_start_a_reply_is_reported_stuck(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from livekit.plugins.atmee import _face
+
+    monkeypatch.setattr(_face, "STALL_TIMEOUT", 0.01)
+    stalls: list[int] = []
+
+    def deliveries() -> Any:
+        d = _face.Deliveries(lambda _: None, stalled=lambda: stalls.append(1))
+        d.set_receipts(True)
+        return d
+
+    d = deliveries()
+    _delivered(d, samples=2400)  # 0.1 s, more to come: it cannot start yet
+    await asyncio.sleep(0.03)
+    assert stalls == []
+    d.end({"delivery_id": 1})  # all of it is in now
+    await _until(lambda: stalls == [1])
+
+    d = deliveries()
+    _delivered(d, samples=24000)  # a second of it: it could start
+    d.segment_started()
+    await asyncio.sleep(0.03)
+    assert stalls == [1]  # it did
+
+
 def test_a_delivery_cleared_before_any_was_played_played_nothing() -> None:
     deliveries, acks, _ = _deliveries()
     deliveries.set_receipts(True)
@@ -2503,13 +2612,14 @@ class SpeechCauseur(TextCauseur):
         self.ws: Any = None
         self.events: list[dict[str, Any]] = []
         self.ended: list[int] = []
+        self.extensions = [AVATAR_EVENT]
 
     async def handle(self, ws: web.WebSocketResponse, event: dict[str, Any]) -> None:
         kind = event.get("type")
         if kind == "session.start":
             self.ws = ws
             self.starts.append(event["session"])
-            session: dict[str, Any] = {"id": "live_x", "extensions": [AVATAR_EVENT]}
+            session: dict[str, Any] = {"id": "live_x", "extensions": list(self.extensions)}
             if self.directs and event["session"].get("playback_control") == "playback-v2":
                 session["playback_control"] = "playback-v2"
             await ws.send_json({"type": "session.started", "session": session})
@@ -2807,6 +2917,144 @@ async def test_an_avatar_started_after_the_model_links_its_next_speech_session(
     assert fake.calls("POST", SPEECH)[1].json["avatarSessionId"] == SESSION_ID
     assert causeur.starts[1]["playback_control"] == "playback-v2"
     await _until(lambda: session.duplex_session.directing)
+    await _close_speech(model, session, avatar, fake)
+
+
+async def test_the_users_words_come_as_whole_messages(
+    fake: FakeAtmee, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    model, session, avatar, _, _, causeur, _, _ = await _speech_avatar(fake, monkeypatch)
+    assert causeur.starts[0]["input_transcript"] == "causeur.input_transcript.v1"
+    duplex = session.duplex_session
+    heard: list[Any] = []
+    duplex.on("input_audio_transcription_completed", heard.append)
+    for text, final in [("What should", False), ("What should I cook", False)]:
+        await causeur.ws.send_json(
+            {"type": "causeur.input_transcript", "text": text, "final": final}
+        )
+    await causeur.ws.send_json(
+        {"type": "causeur.input_transcript", "text": "What should I cook tonight?", "final": True}
+    )
+    await _until(lambda: len(heard) == 3)
+    # one message, its words replaced as they grow, over when the server says
+    assert len({h.item_id for h in heard}) == 1
+    assert [h.is_final for h in heard] == [False, False, True]
+    messages = [m for m in duplex._history.items if getattr(m, "role", None) == "user"]
+    assert [m.text_content for m in messages] == ["What should I cook tonight?"]
+    await causeur.ws.send_json(
+        {"type": "causeur.input_transcript", "text": "Thanks", "final": True}
+    )
+    await _until(lambda: len(heard) == 4)
+    assert heard[3].item_id != heard[0].item_id  # the next message is one of its own
+    await _close_speech(model, session, avatar, fake)
+
+
+async def test_the_app_directs_the_conversation_live(
+    fake: FakeAtmee, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    model, session, avatar, _, _, causeur, _, _ = await _speech_avatar(
+        fake, monkeypatch, directs=False
+    )
+    duplex = session.duplex_session
+    await _until(lambda: duplex._session_started_fut.done())
+    adapter = avatar._model
+    with caplog.at_level("WARNING"):
+        adapter.set_directive("Find out what they study.")
+    assert "does not take this control" in caplog.text  # an older server is sent none
+
+    duplex._extensions = frozenset({"causeur.directive.set", "causeur.emotion.set"})
+    adapter.set_directive("Suggest a club.")
+    adapter.set_emotion("happy")  # no face to write: the replies' feeling
+    adapter.add_note("They just opened the clubs page.")
+    adapter.mute()
+    adapter.mute(False)
+    with pytest.raises(ValueError):
+        adapter.set_emotion("grumpy")
+    kinds = [
+        "causeur.directive.set",
+        "causeur.emotion.set",
+        "session.thinking.append",
+        "session.input_audio.mute",
+        "session.input_audio.unmute",
+    ]
+    await _until(lambda: [e["type"] for e in fake.ws_received if e["type"] in kinds] == kinds)
+    sent = {e["type"]: e for e in fake.ws_received}
+    assert sent["causeur.directive.set"]["directive"] == "Suggest a club."
+    assert sent["causeur.emotion.set"]["emotion"] == "happy"
+    await _close_speech(model, session, avatar, fake)
+
+
+async def test_commentary_refused_while_someone_has_the_floor_is_sent_again(
+    fake: FakeAtmee, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(atmee.realtime, "_COMMENTARY_RETRY_S", 0.01)
+    model, session, avatar, _, _, causeur, _, _ = await _speech_avatar(fake, monkeypatch)
+    asked: list[dict[str, Any]] = []
+    handle = causeur.handle
+
+    async def busy_once(ws: Any, event: dict[str, Any]) -> None:
+        if event.get("type") != "session.commentary.append":
+            await handle(ws, event)
+            return
+        asked.append(event)
+        if len(asked) == 1:
+            error = {"message": "Append commentary between turns", "client_event_id": ""}
+            error["client_event_id"] = event["event_id"]
+            await ws.send_json({"type": "error", "error": error})
+        else:
+            await ws.send_json(
+                {"type": "session.commentary.appended", "client_event_id": event["event_id"]}
+            )
+
+    fake.on_ws = busy_once
+    duplex = session.duplex_session
+    await _until(lambda: duplex._session_started_fut.done())
+    duplex._generate_reply(instructions="Tell them about the weather.")
+    await _until(lambda: len(asked) == 2)
+    assert asked[0]["content"] == asked[1]["content"]
+    await _until(lambda: duplex._commentary == {})
+    await _close_speech(model, session, avatar, fake)
+
+
+async def test_a_linked_speech_session_waits_for_the_renderer(
+    fake: FakeAtmee, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    joined = asyncio.Event()
+
+    async def ready(self: Any) -> None:
+        await joined.wait()
+
+    causeur = SpeechCauseur(fake)
+    model = atmee.realtime.RealtimeModel(avatar_id=AVATAR_ID, http_session=fake.session)
+    avatar, _, agent_session = await _face_avatar(fake, monkeypatch)
+    monkeypatch.setattr(_AvatarAudioOutput, "wait_ready", ready)
+    fake.ws_started = False
+    agent_session.llm = model  # type: ignore[attr-defined]
+    avatar._find_voice(agent_session)
+    fake.script("POST", SPEECH, 201, {**_reserved("spch_s", "t"), "avatarSessionId": SESSION_ID})
+    session = model.session()
+    await session._update_session(instructions="Be brief.")  # type: ignore[attr-defined]
+    await asyncio.sleep(0.05)
+    assert causeur.ws is None  # its greeting would play to no one
+    joined.set()
+    await _until(lambda: causeur.ws is not None)
+    await _close_speech(model, session, avatar, fake)
+
+
+@pytest.mark.usefixtures("no_replacement")
+async def test_a_renderer_that_never_starts_the_reply_is_taken_as_lost(
+    fake: FakeAtmee, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from livekit.plugins.atmee import _face
+
+    monkeypatch.setattr(_face, "STALL_TIMEOUT", 0.01)
+    model, session, avatar, _, _, causeur, _, _ = await _speech_avatar(fake, monkeypatch)
+    await _until(lambda: session.duplex_session.directing)
+    lost: list[Any] = []
+    avatar.on("avatar_lost", lost.append)
+    fake.script("POST", END, 200, {})
+    await causeur.say("Hello there.")  # handed on whole; the renderer never says it started
+    await _until(lambda: lost)
     await _close_speech(model, session, avatar, fake)
 
 

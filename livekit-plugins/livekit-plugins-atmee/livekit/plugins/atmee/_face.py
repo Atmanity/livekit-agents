@@ -88,6 +88,10 @@ PROMPT_EVENT = "causeur.avatar.prompt"
 SEALED_PROMPT_RPC = "avatar.set_sealed_prompt"
 # The rate of Causeur's playback positions (playback-v2), in samples a second.
 PLAYBACK_RATE = 24000
+# How long a renderer may take to start a reply it could have started (a
+# second of its audio, or all of it, handed on) before it is taken as stuck:
+# a start normally takes 1.1 to 1.3 s.
+STALL_TIMEOUT = 5.0
 
 # Why a speech session closes (the speech server's `session.closed` reason),
 # and what the conversation does then. A session that ran its length goes on
@@ -700,6 +704,8 @@ class Delivery:
         self.reply_id: str | None = None
         # how much the client said was played, once it said it finished
         self.played: int | None = None
+        # waiting for the renderer to start it, past which it is stuck
+        self.stall: asyncio.TimerHandle | None = None
 
 
 class Deliveries:
@@ -718,7 +724,13 @@ class Deliveries:
     word is passed on. Without, each delivery is taken as played as soon as
     its audio is handed on: there is nobody to say otherwise. ``cancel`` asks
     Causeur to cut a delivery the renderer was interrupted in, so that the
-    finish can follow its clear.
+    finish can follow its clear. ``stalled`` is told of a renderer that does
+    not start a delivery it could have (:data:`STALL_TIMEOUT`).
+
+    While the renderer is lost (:meth:`renderer_lost`), what it was given is
+    held: once a replacement is in (:meth:`renderer_back`), Causeur is told
+    where the lost one last said it was, and sends the rest again to the
+    replacement.
     """
 
     def __init__(
@@ -726,10 +738,13 @@ class Deliveries:
         send: Callable[[dict[str, Any]], None],
         *,
         cancel: Callable[[Delivery], None] | None = None,
+        stalled: Callable[[], None] | None = None,
     ) -> None:
         self._send = send
         self._cancel = cancel
+        self._stalled = stalled
         self.receipts = False
+        self.lost = False
         self._active: dict[int, Delivery] = {}
         # handed on and not yet said by the renderer to have started, in order
         self._waiting: deque[Delivery] = deque()
@@ -738,9 +753,11 @@ class Deliveries:
     def set_receipts(self, receipts: bool) -> None:
         """Whether a renderer says where playback stops. Without one any
         more, what waits for its word is settled as handed on."""
-        if receipts == self.receipts:
+        if receipts and self.lost:
+            self.renderer_back()  # a replacement is in
+        if receipts == self.receipts and not self.lost:
             return
-        self.receipts = receipts
+        self.receipts, self.lost = receipts, False
         self._waiting.clear()
         self._playing.clear()
         if receipts:
@@ -759,9 +776,35 @@ class Deliveries:
 
     def reset(self) -> None:
         """A new connection: nothing said on the last one holds."""
+        for delivery in self._active.values():
+            _unwatch(delivery)
         self._active.clear()
         self._waiting.clear()
         self._playing.clear()
+
+    def renderer_lost(self) -> None:
+        """The renderer is gone: hold what it was given until a replacement
+        is in, rather than take it as heard."""
+        if not self.receipts:
+            return
+        self.lost = True
+        self._waiting.clear()
+        self._playing.clear()
+        for delivery in self._active.values():
+            _unwatch(delivery)
+
+    def renderer_back(self) -> None:
+        """A replacement is in: what the lost renderer was given is settled
+        where it last said it was (its start), and Causeur sends the rest
+        again, to the replacement."""
+        if not self.lost:
+            return
+        self.lost = False
+        self._waiting.clear()
+        self._playing.clear()
+        for delivery in list(self._active.values()):
+            if delivery.emitted and not delivery.reported:
+                self._finish(delivery, 0, interrupted=True, source="renderer_lost")
 
     def get(self, delivery_id: Any) -> Delivery | None:
         return self._active.get(delivery_id) if type(delivery_id) is int else None
@@ -813,7 +856,46 @@ class Deliveries:
             elif not delivery.clearing:
                 delivery.started = True
                 self._ack(delivery, "started")
+        self._watch(delivery)
         self._played_out(delivery)
+
+    def _watch(self, delivery: Delivery) -> None:
+        """Once the renderer could start ``delivery``, give it
+        :data:`STALL_TIMEOUT` to."""
+        if (
+            self._stalled is None
+            or not self.receipts
+            or self.lost
+            or delivery.stall is not None
+            or delivery.started
+            or delivery.reported
+            or delivery.clearing
+            or (
+                delivery.handed_on < PLAYBACK_RATE
+                and not (delivery.ended and delivery.handed_on >= delivery.received)
+            )
+        ):
+            return
+        delivery.stall = asyncio.get_running_loop().call_later(
+            STALL_TIMEOUT, self._check_stall, delivery
+        )
+
+    def _check_stall(self, delivery: Delivery) -> None:
+        delivery.stall = None
+        if (
+            self._stalled is None
+            or not self.receipts
+            or self.lost
+            or delivery.started
+            or delivery.reported
+            or delivery.clearing
+        ):
+            return
+        logger.warning(
+            "the atmee avatar renderer did not start a reply it was given",
+            extra={"delivery_id": delivery.id, "after_s": STALL_TIMEOUT},
+        )
+        self._stalled()
 
     def _played_out(self, delivery: Delivery) -> None:
         """With nobody to say where playback stops: a delivery Causeur ended
@@ -831,6 +913,7 @@ class Deliveries:
         if delivery is None or delivery.ended:
             return delivery
         delivery.ended = True
+        self._watch(delivery)
         if not self.receipts:
             self._played_out(delivery)
         elif delivery.held is not None and not delivery.held[1]:
@@ -860,6 +943,9 @@ class Deliveries:
         elif not self.receipts:
             # nobody says where it stopped: what was handed on counts as heard
             self._finish(delivery, min(delivery.handed_on, delivery.received), interrupted=True)
+        elif self.lost:
+            # no renderer to answer it: cut where the lost one last said
+            self._finish(delivery, 0, interrupted=True)
         elif delivery.held is not None:
             self._finish(delivery, delivery.held[0], interrupted=True)
         elif not delivery.started:
@@ -880,6 +966,7 @@ class Deliveries:
             if delivery.reported:
                 continue
             delivery.started = True
+            _unwatch(delivery)
             self._playing.append(delivery)
             if not delivery.clearing:
                 self._ack(delivery, "started")
@@ -931,6 +1018,7 @@ class Deliveries:
         if delivery.reported:
             return
         delivery.reported = True
+        _unwatch(delivery)
         if not interrupted and played >= delivery.received:
             delivery.played = played
         self._ack(
@@ -955,7 +1043,14 @@ class Deliveries:
 
     def _forget(self, delivery: Delivery) -> None:
         delivery.reported = True
+        _unwatch(delivery)
         self._active.pop(delivery.id, None)
+
+
+def _unwatch(delivery: Delivery) -> None:
+    if delivery.stall is not None:
+        delivery.stall.cancel()
+        delivery.stall = None
 
 
 class _Sink(Protocol):

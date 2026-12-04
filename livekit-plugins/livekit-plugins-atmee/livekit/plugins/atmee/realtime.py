@@ -42,6 +42,7 @@ from livekit.agents import (
     APIConnectOptions,
     NotGivenOr,
     llm,
+    utils,
 )
 from livekit.agents.llm._realtime import gpt_live as _gpt_live, gpt_live_types as _types
 from livekit.agents.llm.duplex import DuplexOutputTranscriptDelta
@@ -56,6 +57,7 @@ from ._face import (
     Player,
     check_close,
     check_speech_duration,
+    emotion_event,
     end_speech_sessions,
     is_blob,
     reserve_speech_session,
@@ -93,6 +95,22 @@ IMAGE_INPUT = "causeur.image.v1"
 _IMAGE_APPEND = "session.input_image.append"
 _MAX_IMAGE_SIDE = 768
 _MAX_IMAGE_BYTES = 512 * 1024
+# The user's words as whole messages, replaced as they grow, over when the
+# speech session says (rather than after 0.8 s without new words).
+INPUT_TRANSCRIPT = "causeur.input_transcript.v1"
+_INPUT_TRANSCRIPT_EVENT = "causeur.input_transcript"
+# Live direction of the next replies, and an emotion without a face.
+_DIRECTIVE_SET = "causeur.directive.set"
+_EMOTION_SET = "causeur.emotion.set"
+# Commentary refused because someone has the floor is sent again, after 1.5 s
+# and twice as long each time (at most 8 s), for at most 20 s.
+_COMMENTARY_BUSY = "Append commentary between turns"
+_COMMENTARY_RETRY_S = 1.5
+_COMMENTARY_MAX_RETRY_S = 8.0
+_COMMENTARY_TTL_S = 20.0
+# How long a speech session linked to an avatar waits for its renderer to be
+# in the room before it connects: until then nothing it says can be heard.
+_FACE_WAIT_S = 120.0
 
 
 class RealtimeModel(llm.DuplexRealtimeAdapter):
@@ -206,6 +224,40 @@ class RealtimeModel(llm.DuplexRealtimeAdapter):
         took = [s.send_avatar_event(event) for s in list(self._speech._sessions)]  # each of them
         return any(took)
 
+    # Live direction of the conversation.
+
+    def set_directive(self, directive: str) -> None:
+        """Direct the avatar's next replies with what is going on now (your
+        app's state, a goal for this part of the call), in place of the last
+        directive; ``""`` clears it. Kept for later speech sessions too."""
+        self._speech._directive = directive
+        for session in list(self._speech._sessions):
+            session._send_directive()
+
+    def set_emotion(self, emotion: str) -> None:
+        """Change how the avatar feels now, one of :data:`EMOTIONS`: its next
+        replies and, with an :class:`~livekit.plugins.atmee.AvatarSession`, its
+        face. A later cue of the model's may change it again."""
+        event = emotion_event(emotion)  # checks it
+        for session in list(self._speech._sessions):
+            session._set_emotion(event)
+
+    def add_note(self, note: str) -> None:
+        """Tell the avatar something to know without saying it (a fact from
+        your app, what the user did on screen)."""
+        for session in list(self._speech._sessions):
+            session.append_thinking(note)
+
+    def mute(self, muted: bool = True) -> None:
+        """Stop (or, with ``False``, resume) the avatar hearing the user: it
+        hears silence meanwhile, and does not take it for the user's turn
+        ending. Kept for later speech sessions too."""
+        for session in list(self._speech._sessions):
+            if muted:
+                session.mute_input()
+            else:
+                session.unmute_input()
+
 
 class _AdapterSession(_DuplexRealtimeSession):
     """The stock adapter's session, but a speech session that directs the
@@ -299,6 +351,8 @@ class SpeechModel(_gpt_live.GPTLiveModel):
         self._face: AvatarSession | None = None
         self._directable = False
         self._sessions: weakref.WeakSet[RealtimeSession] = weakref.WeakSet()
+        # set by RealtimeModel, for every speech session
+        self._directive: str | None = None
 
     def _link(self) -> str | None:
         """The avatar session a new speech session is linked to."""
@@ -357,7 +411,17 @@ class RealtimeSession(_gpt_live.GPTLiveSession):
         self._emotion: dict[str, Any] | None = None
         self._pending_gesture: dict[str, Any] | None = None
         self._warned_face = False
-        self.deliveries = Deliveries(self.send_event, cancel=self._cancel_delivery)
+        self.deliveries = Deliveries(
+            self.send_event, cancel=self._cancel_delivery, stalled=self._renderer_stalled
+        )
+        # what the speech session takes (session.started's extensions); the
+        # user's message being heard: its id, when it began and its words;
+        # commentary sent and not yet taken: its text, until when it is sent
+        # again if refused, and the wait before the next try
+        self._extensions: frozenset[str] = frozenset()
+        self._user_message: tuple[str, float, str] | None = None
+        self._commentary: dict[str, tuple[str, float, float]] = {}
+        self._warned_controls: set[str] = set()
         self.player: Player | None = None
         # the adapter's: a directed reply is over
         self._on_transcript_end: Callable[[], None] | None = None
@@ -398,6 +462,7 @@ class RealtimeSession(_gpt_live.GPTLiveSession):
         return info
 
     async def _create_ws_conn(self) -> aiohttp.ClientWebSocketResponse:
+        await self._wait_for_face()
         # A speech session admits one connection, once: a reconnect reserves a
         # new one, and the session before it is over.
         if self._speech_sessions:
@@ -413,6 +478,19 @@ class RealtimeSession(_gpt_live.GPTLiveSession):
         self._ws = await super()._create_ws_conn()
         return self._ws
 
+    async def _wait_for_face(self) -> None:
+        """With an avatar, connect once its renderer is in the room: the
+        speech session greets the user as it starts, and nothing it says can
+        be heard before."""
+        face = self._atmee_model._face
+        output = face._audio_output if face is not None and self._atmee_model._directable else None
+        if output is None or output._lost:
+            return
+        try:
+            await asyncio.wait_for(output.wait_ready(), _FACE_WAIT_S)
+        except Exception as e:
+            logger.debug("starting the speech session without the avatar", extra={"error": str(e)})
+
     def _create_ws_url_and_headers(self) -> tuple[str, dict[str, str]]:
         assert self._info is not None
         return self._info.url, speech_headers(self._info)
@@ -426,6 +504,13 @@ class RealtimeSession(_gpt_live.GPTLiveSession):
             if "image_input" in message:
                 self._start_without_images()
                 return
+        if etype == "error" and self._commentary_refused(event.get("error") or {}):
+            return
+        if etype == "session.commentary.appended":
+            self._commentary.pop(event.get("client_event_id") or "", None)
+        if etype == _INPUT_TRANSCRIPT_EVENT:
+            self._user_words(event)
+            return
         if etype == "session.started":
             self._started(event.get("session") or {})
             super()._handle_event(event)
@@ -455,6 +540,7 @@ class RealtimeSession(_gpt_live.GPTLiveSession):
     def _started(self, session: dict[str, Any]) -> None:
         """A speech session started: whether it takes the camera, and whether
         Causeur directs the face on it."""
+        self._extensions = frozenset(session.get("extensions") or ())
         self._images_taken = self._images_asked and session.get("image_input") == IMAGE_INPUT
         if self._images_asked and not self._images_taken:
             self._warn_no_images()
@@ -483,6 +569,9 @@ class RealtimeSession(_gpt_live.GPTLiveSession):
                 if pending is not None:
                     self.send_event(pending)
         self._pending_gesture = None
+        directive = self._atmee_model._directive
+        if directive is not None and self._control(_DIRECTIVE_SET):
+            self.send_event({"type": _DIRECTIVE_SET, "directive": directive})
         face = self._atmee_model._face
         if face is not None:
             face._speech_directing(self, directing)
@@ -565,6 +654,116 @@ class RealtimeSession(_gpt_live.GPTLiveSession):
                 "user's camera"
             )
 
+    # Live direction: RealtimeModel's set_directive and set_emotion.
+
+    def _send_directive(self) -> None:
+        directive = self._atmee_model._directive
+        if directive is None or not self._session_started_fut.done():
+            return  # sent once it starts
+        if self._control(_DIRECTIVE_SET):
+            self.send_event({"type": _DIRECTIVE_SET, "directive": directive})
+
+    def _set_emotion(self, event: dict[str, Any]) -> None:
+        if self.send_avatar_event(event):
+            return  # Causeur writes the face with it
+        if self._session_started_fut.done() and self._control(_EMOTION_SET):
+            self.send_event({"type": _EMOTION_SET, "emotion": event["emotion"]})
+
+    def _control(self, kind: str) -> bool:
+        """Whether the speech session takes ``kind``, warning once if not."""
+        if kind in self._extensions:
+            return True
+        if kind not in self._warned_controls:
+            self._warned_controls.add(kind)
+            logger.warning(
+                "the Atmee speech server does not take this control; it is not sent",
+                extra={"control": kind},
+            )
+        return False
+
+    # The user's words, whole: each event replaces the message so far.
+
+    def _user_words(self, event: dict[str, Any]) -> None:
+        text, final = str(event.get("text") or ""), event.get("final") is True
+        if self._user_message is None:
+            message_id = utils.shortuuid("speech_")
+            self._user_message = (message_id, time.time(), text)
+            self._history.insert(
+                llm.ChatMessage(id=message_id, role="user", content=[""], transcript_confidence=1.0)
+            )
+            self.emit("input_speech_started", llm.InputSpeechStartedEvent())
+        message_id, started_at, _ = self._user_message
+        self._user_message = (message_id, started_at, text)
+        if isinstance(message := self._history.get_by_id(message_id), llm.ChatMessage):
+            message.content[0] = text
+        self.emit(
+            "input_audio_transcription_completed",
+            llm.InputTranscriptionCompleted(
+                item_id=message_id, transcript=text, is_final=final, turn_started_at=started_at
+            ),
+        )
+        if final:
+            self._user_message = None
+            self.emit(
+                "input_speech_stopped",
+                llm.InputSpeechStoppedEvent(user_transcription_enabled=False),
+            )
+
+    def _end_user_message(self) -> None:
+        """The speech session is over: the user's message so far is final."""
+        if self._user_message is not None:
+            self._user_words({"text": self._user_message[2], "final": True})
+
+    # Commentary (generate_reply) refused while someone has the floor is
+    # sent again, as Causeur's own client does.
+
+    def _append(
+        self,
+        event_cls: type[_types.InstructionsAppendEvent]
+        | type[_types.ThinkingAppendEvent]
+        | type[_types.CommentaryAppendEvent],
+        text: str,
+        delegation_id: str | None,
+    ) -> None:
+        if event_cls is _types.CommentaryAppendEvent and delegation_id is None:
+            self._send_commentary(text, time.monotonic() + _COMMENTARY_TTL_S, _COMMENTARY_RETRY_S)
+            return
+        super()._append(event_cls, text, delegation_id)
+
+    def _send_commentary(self, text: str, deadline: float, retry_s: float) -> None:
+        if self._closing:
+            return
+        event_id = utils.shortuuid("append_")
+        self._commentary[event_id] = (text, deadline, retry_s)
+        self.send_event(
+            _types.CommentaryAppendEvent(event_id=event_id, delegation_id=None, content=text)
+        )
+
+    def _commentary_refused(self, error: dict[str, Any]) -> bool:
+        """Whether ``error`` refused commentary only because someone has the
+        floor: it is then sent again later, or dropped once stale."""
+        pending = self._commentary.pop(error.get("client_event_id") or "", None)
+        if pending is None or error.get("message") != _COMMENTARY_BUSY:
+            return False
+        text, deadline, retry_s = pending
+        if time.monotonic() + retry_s > deadline:
+            logger.info("dropping atmee commentary: the floor was not free in time")
+            return True
+        asyncio.get_running_loop().call_later(
+            retry_s,
+            self._send_commentary,
+            text,
+            deadline,
+            min(retry_s * 2, _COMMENTARY_MAX_RETRY_S),
+        )
+        return True
+
+    def _renderer_stalled(self) -> None:
+        """The renderer did not start a reply it could have: replace it."""
+        face = self._atmee_model._face
+        if face is not None and face._directing is self:
+            face._renderer_lost("did not start a reply")
+
     def _cancel_delivery(self, delivery: Delivery) -> None:
         """The renderer was cut off in ``delivery`` by something other than
         Causeur: ask Causeur to cut it too, so that its clear can be answered."""
@@ -600,12 +799,15 @@ class RealtimeSession(_gpt_live.GPTLiveSession):
             # frame goes out until the next one takes images
             self._images_taken = False
             self._frame = None
+            self._end_user_message()
             if self.player is not None:
                 self.player.stop_all()
             self.deliveries.reset()
 
     def _reset_for_reconnect(self) -> None:
         super()._reset_for_reconnect()
+        self._end_user_message()
+        self._extensions = frozenset()
         # what was said to the last speech session means nothing to the next
         queued: list[Any] = []
         while not self._msg_ch.empty():
@@ -641,6 +843,7 @@ class RealtimeSession(_gpt_live.GPTLiveSession):
         if session.audio is not None:
             session.audio.output = None
         session.triggers = None
+        setattr(session, "input_transcript", INPUT_TRANSCRIPT)  # noqa: B010
         self._images_asked = self._atmee_model._vision
         if self._images_asked:
             setattr(session, "image_input", IMAGE_INPUT)  # noqa: B010

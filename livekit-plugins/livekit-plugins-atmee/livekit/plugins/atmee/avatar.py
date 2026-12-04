@@ -36,6 +36,7 @@ from livekit.agents import (
     utils,
 )
 from livekit.agents.voice.avatar import AvatarSession as BaseAvatarSession, DataStreamAudioOutput
+from livekit.agents.voice.avatar._datastream_io import RPC_CLEAR_BUFFER
 from livekit.agents.voice.io import AudioOutput, AudioOutputCapabilities
 from livekit.agents.voice.room_io import ATTRIBUTE_PUBLISH_ON_BEHALF
 
@@ -137,6 +138,9 @@ class _AvatarAudioOutput(DataStreamAudioOutput):
     _lost_position: float | None = None
     _lost_pushed = 0.0
     _lost_cleared = False
+    # receipts owed by the renderer for segments a clear settled without
+    # them: should one still come, it is not the next segment's
+    _stale_receipts = 0
 
     async def capture_frame(self, frame: rtc.AudioFrame) -> None:
         if self._lost:
@@ -179,12 +183,33 @@ class _AvatarAudioOutput(DataStreamAudioOutput):
         return frames
 
     def flush(self) -> None:
+        tail = self._resampler.flush() if self._resampler is not None else []
         self._resampler = None
         if self._lost:
             self._flush_lost()
             return
         self._capturing = False
-        super().flush()
+        writer = self._stream_writer
+        if not tail or writer is None:
+            super().flush()
+            return
+        # the last milliseconds the resampler held end the segment, written
+        # before the stream closes
+        self._stream_writer = None
+        AudioOutput.flush(self)
+        self._pushed_duration += sum(f.duration for f in tail)
+        task = asyncio.create_task(self._close_after(writer, tail))
+        self._tasks.add(task)
+        task.add_done_callback(self._tasks.discard)
+
+    async def _close_after(
+        self, writer: rtc.ByteStreamWriter, frames: list[rtc.AudioFrame]
+    ) -> None:
+        try:
+            for frame in frames:
+                await writer.write(bytes(frame.data))
+        finally:
+            await writer.aclose()
 
     def clear_buffer(self) -> None:
         self._resampler = None
@@ -263,12 +288,45 @@ class _AvatarAudioOutput(DataStreamAudioOutput):
     def _handle_playback_started(self, data: rtc.RpcInvocationData) -> str:
         if self._lost:
             return "ok"  # a late receipt from the avatar that left
+        if data.caller_identity == self._destination_identity:
+            # it answers for a segment that came after: no earlier receipt is owed
+            self._stale_receipts = 0
         return super()._handle_playback_started(data)
 
     def _handle_playback_finished(self, data: rtc.RpcInvocationData) -> str:
         if self._lost:
             return "ok"
+        if self._stale_receipts and data.caller_identity == self._destination_identity:
+            self._stale_receipts -= 1
+            return "ok"  # for a segment already settled
         return super()._handle_playback_finished(data)
+
+    async def _clear_buffer_task(self, pushed_duration: float, captured_segments: int) -> None:
+        """The SDK's clear, but a renderer that does not answer within the
+        timeout is taken to have stopped where it must have been, not at the
+        end of all it was sent (which runs far ahead of playback), and its
+        late receipt, should it come, is not taken for the next segment's."""
+        position = self._played_estimate()
+        timeout = self._clear_buffer_timeout
+        try:
+            await self._room.local_participant.perform_rpc(
+                destination_identity=self._destination_identity,
+                method=RPC_CLEAR_BUFFER,
+                payload="",
+            )
+        except Exception as e:
+            logger.warning("could not clear the atmee avatar's audio", extra={"error": str(e)})
+            timeout = 0
+        if timeout is None or not self._pending_playback_count:
+            return
+        try:
+            await asyncio.wait_for(self.wait_for_playout(), timeout)
+        except asyncio.TimeoutError:
+            finished = self.captured_playout_segments - self._pending_playback_count
+            missing = max(0, captured_segments - finished)
+            self._stale_receipts += missing
+            for _ in range(missing):
+                self.on_playback_finished(playback_position=position, interrupted=True)
 
 
 class AvatarSession(
@@ -1013,6 +1071,9 @@ class AvatarSession(
         """No renderer will come back: the model goes on unlinked, its audio
         the agent's again."""
         self._gone = True
+        if self._directing is not None:
+            # none will come back for what waited: it was heard as far as it got
+            self._directing.deliveries.set_receipts(False)
         if self._model is not None:
             self._model._relink()
 
@@ -1027,10 +1088,11 @@ class AvatarSession(
         output.avatar_lost()
         self._delivery = None  # nothing plays it now
         if self._directing is not None:
-            # nothing plays Causeur's audio until a renderer is back
+            # nothing plays Causeur's audio until a renderer is back; what the
+            # lost one was given waits for it, to be sent again
             self._directing.player.stop_all()
             self._directing.player.sink = None
-            self._directing.deliveries.set_receipts(False)
+            self._directing.deliveries.renderer_lost()
         audio = agent_session.output.audio
         if _last_sink(audio) is self._silent:
             # back in the chain, to be swapped for the agent's own voice
