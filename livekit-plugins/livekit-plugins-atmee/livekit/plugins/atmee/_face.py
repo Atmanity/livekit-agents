@@ -698,6 +698,8 @@ class Delivery:
         # a renderer's finish that waits for Causeur's end or clear
         self.held: tuple[int, bool] | None = None
         self.reply_id: str | None = None
+        # how much the client said was played, once it said it finished
+        self.played: int | None = None
 
 
 class Deliveries:
@@ -837,6 +839,19 @@ class Deliveries:
 
     def clear(self, event: dict[str, Any]) -> Delivery | None:
         delivery = self.get(event.get("delivery_id"))
+        if delivery is not None and delivery.played is not None and not delivery.clearing:
+            # Causeur cut it while its natural finish was on the way: a clear
+            # is a barrier that a natural finish does not answer, so it is
+            # answered again, interrupted where it ended
+            delivery.clearing = True
+            self._ack(
+                delivery,
+                "finished",
+                played_samples=delivery.played,
+                interrupted=True,
+                position_source="renderer_reported",
+            )
+            return delivery
         if delivery is None or delivery.reported:
             return delivery
         delivery.clearing = True
@@ -916,6 +931,8 @@ class Deliveries:
         if delivery.reported:
             return
         delivery.reported = True
+        if not interrupted and played >= delivery.received:
+            delivery.played = played
         self._ack(
             delivery,
             "finished",

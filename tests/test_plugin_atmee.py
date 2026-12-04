@@ -2275,6 +2275,25 @@ def test_a_natural_finish_waits_for_causeurs_end() -> None:
     assert _finished(acks) == [(2400, False, "renderer_reported")]
 
 
+def test_a_clear_crossing_a_natural_finish_is_answered_as_interrupted() -> None:
+    # Causeur takes a clear as a barrier: a natural finish already on its
+    # way when it cut the reply does not answer it, so the clear is answered
+    # again, or nothing plays until Causeur gives up on it (10 s)
+    deliveries, acks, _ = _deliveries()
+    deliveries.set_receipts(True)
+    _delivered(deliveries)
+    deliveries.segment_started()
+    deliveries.end({"delivery_id": 1})
+    deliveries.segment_finished(0.1, False)
+    deliveries.clear({"delivery_id": 1})
+    assert _finished(acks) == [
+        (2400, False, "renderer_reported"),
+        (2400, True, "renderer_reported"),
+    ]
+    deliveries.clear({"delivery_id": 1})  # answered once
+    assert len(_finished(acks)) == 2
+
+
 def test_a_delivery_cleared_before_any_was_played_played_nothing() -> None:
     deliveries, acks, _ = _deliveries()
     deliveries.set_receipts(True)
