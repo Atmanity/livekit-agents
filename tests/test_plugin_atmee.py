@@ -2819,6 +2819,8 @@ async def test_a_face_that_comes_while_the_prewarm_reserves_is_linked(
     assert "avatarSessionId" not in reserved[0].json
     assert reserved[1].json["avatarSessionId"] == SESSION_ID
     assert len(fake.calls("POST", f"{SPEECH}/spch_a/end")) == 1
+    # the session dropped while reserved was never connected to
+    assert len([c for c in fake.requests if c.path == "/ws"]) == 1
     audio, _ = await _speak(voice, "Hello there.")
     assert audio and len(reserved) == 2
     assert causeur.violations == []
