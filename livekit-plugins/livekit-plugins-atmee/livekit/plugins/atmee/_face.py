@@ -969,6 +969,12 @@ class Player:
         self._queue: asyncio.Queue[tuple[Delivery, Any]] = asyncio.Queue()
         self._open: Delivery | None = None  # captured into the sink, not flushed
         self._last: Delivery | None = None  # the last one handed to the sink
+        # flush/clear must not run while capture_frame is in flight: that ends
+        # the segment under the write, so its tail opens a new one the clear
+        # already missed (or blocks behind the interruption)
+        self._sink_lock = asyncio.Lock()
+        self._pending_cut: bool | None = None  # True: flush then clear; False: clear only
+        self._cut_task: asyncio.Task[None] | None = None
         self._task = asyncio.create_task(self._run(), name="atmee_speech_player")
 
     def handle(self, event: dict[str, Any]) -> None:
@@ -1006,12 +1012,29 @@ class Player:
         """Stop what the renderer plays. A segment still open is ended
         first, as the agent's own playback does on an interruption: the
         renderer drops the rest of a cleared segment, so audio captured into
-        it afterwards (the next delivery's) would never be played."""
+        it afterwards (the next delivery's) would never be played.
+
+        Scheduled onto the sink lock so it never interleaves with an in-flight
+        ``capture_frame`` from the player task.
+        """
         if open_delivery is not None and self._open is open_delivery:
             self._open = None
         if self.sink is None:
             return
-        if open_delivery is not None:
+        flush = open_delivery is not None
+        self._pending_cut = flush if self._pending_cut is None else (self._pending_cut or flush)
+        if self._cut_task is None or self._cut_task.done():
+            self._cut_task = asyncio.create_task(self._drain_cut(), name="atmee_speech_cut")
+
+    async def _drain_cut(self) -> None:
+        async with self._sink_lock:
+            self._apply_pending_cut()
+
+    def _apply_pending_cut(self) -> None:
+        if self._pending_cut is None or self.sink is None:
+            return
+        flush, self._pending_cut = self._pending_cut, None
+        if flush:
             self.sink.flush()
         self.sink.clear_buffer()
 
@@ -1027,26 +1050,32 @@ class Player:
                     self.deliveries.emitted(delivery, len(data) // 2)
                 continue
             try:
-                if data is _END:
-                    if self._open is delivery:
+                async with self._sink_lock:
+                    self._apply_pending_cut()
+                    if delivery.reported or delivery.clearing:
+                        continue
+                    if data is _END:
+                        if self._open is delivery:
+                            self._open = None
+                            sink.flush()
+                        continue
+                    if self._open is not None and self._open is not delivery:
+                        # Causeur went on without the last one's end: drop its rest
                         self._open = None
                         sink.flush()
-                    continue
-                if self._open is not None and self._open is not delivery:
-                    # Causeur went on without the last one's end: drop its rest
-                    self._cut(self._open)
-                self._open = self._last = delivery
-                samples = len(data) // 2
-                await sink.capture_frame(
-                    rtc.AudioFrame(
-                        data=data,
-                        sample_rate=PLAYBACK_RATE,
-                        num_channels=1,
-                        samples_per_channel=samples,
+                        sink.clear_buffer()
+                    self._open = self._last = delivery
+                    samples = len(data) // 2
+                    await sink.capture_frame(
+                        rtc.AudioFrame(
+                            data=data,
+                            sample_rate=PLAYBACK_RATE,
+                            num_channels=1,
+                            samples_per_channel=samples,
+                        )
                     )
-                )
-                if not delivery.clearing:
-                    self.deliveries.emitted(delivery, samples)
+                    if not delivery.clearing:
+                        self.deliveries.emitted(delivery, samples)
             except asyncio.CancelledError:
                 raise
             except Exception as e:
@@ -1057,3 +1086,5 @@ class Player:
     async def aclose(self) -> None:
         self.stop_all()
         await utils.aio.cancel_and_wait(self._task)
+        if self._cut_task is not None:
+            await self._cut_task

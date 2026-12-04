@@ -529,8 +529,12 @@ class RealtimeSession(_gpt_live.GPTLiveSession):
             except Exception as e:
                 logger.debug("could not encode a camera frame", extra={"error": str(e)})
                 continue
-            if self._frame is not None or not self._images_taken:
-                continue  # a newer frame came, or the speech session went
+            # Send what we encoded even if a newer frame arrived during the
+            # encode: a live camera replaces _frame every interval, so skipping
+            # on a waiting frame would encode forever and never send. The loop
+            # still picks up the latest next.
+            if not self._images_taken:
+                continue  # the speech session went
             if len(data) > _MAX_IMAGE_BYTES:
                 logger.debug("a camera frame is too large to send", extra={"bytes": len(data)})
                 continue
