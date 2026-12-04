@@ -990,10 +990,7 @@ class Player:
             if delivery is not None and not delivery.reported and delivery.emitted:
                 # flushed or not, what the renderer holds of it goes; its
                 # receipt says how much played
-                if self._open is delivery:
-                    self._open = None
-                if self.sink is not None:
-                    self.sink.clear_buffer()
+                self._cut(delivery if self._open is delivery else None)
             d.clear(event)
 
     def stop_all(self) -> None:
@@ -1001,9 +998,22 @@ class Player:
         while not self._queue.empty():
             self._queue.get_nowait()
         playing = self._open is not None or (self._last is not None and not self._last.reported)
+        if playing:
+            self._cut(self._open)
         self._open = self._last = None
-        if playing and self.sink is not None:
-            self.sink.clear_buffer()
+
+    def _cut(self, open_delivery: Delivery | None) -> None:
+        """Stop what the renderer plays. A segment still open is ended
+        first, as the agent's own playback does on an interruption: the
+        renderer drops the rest of a cleared segment, so audio captured into
+        it afterwards (the next delivery's) would never be played."""
+        if open_delivery is not None and self._open is open_delivery:
+            self._open = None
+        if self.sink is None:
+            return
+        if open_delivery is not None:
+            self.sink.flush()
+        self.sink.clear_buffer()
 
     async def _run(self) -> None:
         while True:
@@ -1024,7 +1034,7 @@ class Player:
                     continue
                 if self._open is not None and self._open is not delivery:
                     # Causeur went on without the last one's end: drop its rest
-                    sink.clear_buffer()
+                    self._cut(self._open)
                 self._open = self._last = delivery
                 samples = len(data) // 2
                 await sink.capture_frame(

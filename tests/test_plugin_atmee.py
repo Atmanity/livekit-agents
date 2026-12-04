@@ -2665,6 +2665,10 @@ async def test_causeurs_barge_in_cuts_the_avatar_and_is_acknowledged_after_its_c
     output.emit("playback_started", None)
     await causeur.clear(d)  # the user spoke over it
     await _until(lambda: ("clear", 0) in sink.calls)
+    # the open segment is ended before it is cleared, as the agent's own
+    # playback does: the renderer drops the rest of a cleared segment, so the
+    # next reply must open a new one, or it is never heard
+    assert sink.calls == [("audio", 2400), ("flush", 0), ("clear", 0)]
     output.emit(
         "playback_finished", PlaybackFinishedEvent(playback_position=0.05, interrupted=True)
     )
@@ -2674,7 +2678,7 @@ async def test_causeurs_barge_in_cuts_the_avatar_and_is_acknowledged_after_its_c
 
     # cut off by something other than Causeur: Causeur is asked to cut it too
     d = await causeur.say("Another")
-    await _until(lambda: sink.calls.count(("flush", 0)) == 1)
+    await _until(lambda: sink.calls.count(("flush", 0)) == 2)
     output.emit("playback_started", None)
     output.emit(
         "playback_finished", PlaybackFinishedEvent(playback_position=0.02, interrupted=True)
@@ -2685,11 +2689,12 @@ async def test_causeurs_barge_in_cuts_the_avatar_and_is_acknowledged_after_its_c
     # Causeur sent all of it, and the avatar is still saying it when the user
     # speaks over it: the commonest barge-in
     d = await causeur.say("A third")
-    await _until(lambda: sink.calls.count(("flush", 0)) == 2)
+    await _until(lambda: sink.calls.count(("flush", 0)) == 3)
     output.emit("playback_started", None)
     clears = sink.calls.count(("clear", 0))
     await causeur.clear(d)
     await _until(lambda: sink.calls.count(("clear", 0)) == clears + 1)
+    assert sink.calls.count(("flush", 0)) == 3  # ended already: only cleared
     output.emit(
         "playback_finished", PlaybackFinishedEvent(playback_position=0.04, interrupted=True)
     )
