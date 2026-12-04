@@ -501,7 +501,7 @@ class FaceConnection:
     def reconnect(self) -> None:
         """End this speech session and open a new one, linked anew: the
         renderer changed key, or another face came. One being opened is
-        dropped once it opens, as it was linked to what was."""
+        dropped, as it was linked to what was."""
         self._restart = True
         if self._ws is not None and not self._ws.closed:
             # held until done: the loop keeps only a weak reference to a task
@@ -513,22 +513,13 @@ class FaceConnection:
         error: Exception | None = None
         try:
             while not self._closed:
-                if self._speech_sessions:
-                    if self._restart:
-                        self._restart = False
-                    else:
-                        reason, self._close_reason = self._close_reason, None
-                        self._transient_closes = check_close(reason, self._transient_closes)
+                if self._speech_sessions and not self._restart:
+                    reason, self._close_reason = self._close_reason, None
+                    self._transient_closes = check_close(reason, self._transient_closes)
                 ended, self._speech_sessions = self._speech_sessions, []
                 await end_speech_sessions(self._api, ended)
                 try:
                     ws = await self._connect()
-                    if self._restart:
-                        # relinked while it was opened: it is linked to what
-                        # was; the next one is linked anew
-                        self._ws = None
-                        await ws.close()
-                        continue
                 except (AtmeeException, aiohttp.ClientError, asyncio.TimeoutError) as e:
                     if isinstance(e, AtmeeStatusError) and (
                         e.status_code < 500 or not e.retryable or e.code in _FINAL_RESERVATION
@@ -544,8 +535,13 @@ class FaceConnection:
                         self._speech_sessions.append("")  # counted as a drop next time round
                     await asyncio.sleep(self._api._conn_options.retry_interval)
                     continue
+                if ws is None:
+                    continue  # relinked while it was reserved: ended next time round
                 try:
-                    await self._serve(ws)
+                    # relinked while it was opened, it is linked to what was:
+                    # it is closed, and the next one is linked anew
+                    if not self._restart:
+                        await self._serve(ws)
                 except (AtmeeException, aiohttp.ClientError, ConnectionError) as e:
                     # a session that never started, or a write cut off by the
                     # close: a drop like any other, counted by check_close
@@ -568,7 +564,9 @@ class FaceConnection:
             if not self._closed and self._on_stopped is not None:
                 self._on_stopped(error)
 
-    async def _connect(self) -> aiohttp.ClientWebSocketResponse:
+    async def _connect(self) -> aiohttp.ClientWebSocketResponse | None:
+        """The session's connection, started; None when a relink came while
+        it was reserved (nothing is opened for it)."""
         # a relink asked for from here on reaches a session linked before it
         self._restart = False
         info = await reserve_speech_session(
@@ -581,6 +579,8 @@ class FaceConnection:
         )
         self.info = info
         self._speech_sessions.append(info.session_id)
+        if self._restart:
+            return None
         try:
             ws = await asyncio.wait_for(
                 self._api._ensure_session().ws_connect(url=info.url, headers=speech_headers(info)),
