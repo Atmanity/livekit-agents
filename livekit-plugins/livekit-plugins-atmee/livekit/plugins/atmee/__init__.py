@@ -27,31 +27,49 @@ studio or with the Atmee API)::
 See https://docs.livekit.io/agents/models/avatar/plugins/atmee/ for more information.
 """
 
+from . import realtime
+from ._face import EMOTIONS
 from .api import (
     SUPPORTED_AVATAR_VERSIONS,
     AtmeeAPI,
+    AtmeeAvatarBusyError,
     AtmeeAvatarNotReadyError,
     AtmeeAvatarWarmingError,
+    AtmeeConnectionError,
     AtmeeException,
     AtmeeNoCapacityError,
+    AtmeeStatusError,
+    AvatarEngine,
     AvatarInfo,
     AvatarSessionInfo,
     AvatarVersion,
+    SpeechMode,
+    SpeechSessionInfo,
 )
 from .avatar import AvatarSession
+from .tts import TTS
 from .version import __version__
 
 __all__ = [
+    "EMOTIONS",
     "SUPPORTED_AVATAR_VERSIONS",
     "AtmeeAPI",
+    "AtmeeAvatarBusyError",
     "AtmeeAvatarNotReadyError",
     "AtmeeAvatarWarmingError",
+    "AtmeeConnectionError",
     "AtmeeException",
     "AtmeeNoCapacityError",
+    "AtmeeStatusError",
+    "AvatarEngine",
     "AvatarInfo",
     "AvatarSession",
     "AvatarSessionInfo",
     "AvatarVersion",
+    "SpeechMode",
+    "SpeechSessionInfo",
+    "TTS",
+    "realtime",
     "__version__",
 ]
 
